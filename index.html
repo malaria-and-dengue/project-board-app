@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Project Board</title><link rel="manifest" href="manifest.json"><meta name="theme-color" content="#5e1225"><link rel="icon" href="icon-192.png">
+<style>
+:root{color-scheme:light dark;--wine:#5e1225;--bg:light-dark(#fbf9fa,#131314);--ink:light-dark(#1b1b1d,#e8e6e8)}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+[hidden]{display:none!important}
+#app{display:flex;flex-direction:column;height:100%}
+header{display:flex;justify-content:flex-end;background:var(--wine);padding:env(safe-area-inset-top) 4px 0}
+header button{min-height:48px;background:none;border:0;color:#fff;font:600 15px system-ui,sans-serif;padding:0 14px}
+iframe{flex:1;border:0;width:100%}
+main,dialog{max-width:520px;margin:0 auto;padding:24px 16px}
+dialog{width:100%;border:0;border-radius:20px;background:var(--bg);color:var(--ink)}
+h1,h2{margin:0 0 12px;font-size:20px}
+input[type=url]{width:100%;min-height:48px;font:16px system-ui;padding:0 12px}
+button.big{display:block;width:100%;min-height:48px;margin:10px 0;border:0;border-radius:24px;background:var(--wine);color:#fff;font:600 16px system-ui,sans-serif}
+button.plain{background:none;color:var(--ink);border:1px solid currentColor}
+label.row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:48px}
+label.row input{width:24px;height:24px;accent-color:var(--wine)}
+</style></head><body>
+<main id="first" hidden>
+  <h1>Project Board</h1>
+  <p>Paste your board link. It stays on this phone.</p>
+  <input id="link" type="url" autocomplete="off" aria-label="Your board link">
+  <button class="big" id="save">Open my board</button>
+  <p id="bad" role="alert"></p>
+</main>
+<div id="app" hidden>
+  <header><button id="bell" aria-haspopup="dialog">🔔 Notifications</button></header>
+  <iframe id="board" title="Board" allow="clipboard-write"></iframe>
+</div>
+<dialog id="panel" aria-labelledby="ph">
+  <h2 id="ph">Notifications</h2>
+  <p id="state" role="status"></p>
+  <button class="big" id="toggle">Turn on</button>
+  <button class="big plain" id="test" hidden>Send me a test</button>
+  <fieldset id="lists" hidden><legend>Tell me about changes to</legend></fieldset>
+  <button class="big plain" id="change">Use a different link</button>
+  <button class="big plain" id="close">Close</button>
+</dialog>
+<script>
+const $ = id => document.getElementById(id), LINK = /^https:\/\/script\.google\.com\/(a\/[\w.-]+\/)?(a\/)?macros\/s\/[\w-]+\/exec\?k=[A-Za-z0-9]{40,}/;
+let link = localStorage.getItem("link"), info = null, sub = null, reg = null;
+const can = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const post = async o => { const [url, k] = link.split("?k="); const a = await (await fetch(url, {method:"POST", body:JSON.stringify({k, ...o})})).json(); if(a.error) throw new Error(a.error); return a; };
+const keep = async () => (await caches.open("board")).put("link", new Response(link));
+async function start(){
+  $("first").hidden = !!link; $("app").hidden = !link; if(!link) return;
+  if($("board").src!==link) $("board").src = link;
+  if(can){ await keep(); reg = await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready; sub = await reg.pushManager.getSubscription(); }
+}
+$("save").onclick = () => { const m = LINK.exec($("link").value.trim()); if(!m){ $("bad").textContent = "That isn't a board link. Copy the whole link and paste it here."; return; } link = m[0]; localStorage.setItem("link", link); start(); };
+const show = () => { const on = !!sub && Notification.permission==="granted" && localStorage.getItem("on")==="1";
+  $("toggle").textContent = on ? "Turn off" : "Turn on"; $("test").hidden = !on; $("state").textContent = !can ? "This browser can't show notifications. Use Chrome, and on an iPhone add the app to the Home Screen first." : on ? "On for this phone." : "Off for this phone."; $("toggle").hidden = !can; return on; };
+function lists(){
+  const box = $("lists"); box.hidden = !info; if(!info) return;
+  box.querySelectorAll("label").forEach(l => l.remove());
+  const muted = new Set(info.muted.map(x => x.toLowerCase()));
+  for(const name of info.lists){ const l = document.createElement("label"), t = document.createElement("span"), c = document.createElement("input"); l.className = "row"; t.textContent = name; c.type = "checkbox"; c.checked = !muted.has(name.toLowerCase()); c.value = name; l.append(t,c); box.append(l);
+    c.onchange = async () => { info.muted = [...box.querySelectorAll("input")].filter(i => !i.checked).map(i => i.value); try{ await post({do:"mute", lists:info.muted}); }catch(e){ c.checked = !c.checked; $("state").textContent = "Not saved. Try again."; } }; }
+}
+const load = async () => { const a = await (await fetch(link+"&push=info", {cache:"no-store"})).json(); if(a.error) throw new Error(a.error); info = a; lists(); };
+$("bell").onclick = async () => { info = null; lists(); $("panel").showModal(); show(); try{ await load(); }catch(e){ $("state").textContent = "Can't reach the board just now."; } };
+$("toggle").onclick = async () => {
+  $("toggle").disabled = true;
+  try{
+    if(show()){ const end = sub.endpoint; await post({do:"off", endpoint:end}); await sub.unsubscribe(); sub = null; localStorage.removeItem("on"); show(); }
+    else{
+      if(await Notification.requestPermission()!=="granted"){ $("state").textContent = "Notifications are blocked. Allow them for this app in your phone's settings."; return; }
+      if(!info) await load();
+      if(sub) await sub.unsubscribe();
+      sub = await reg.pushManager.subscribe({userVisibleOnly:true, applicationServerKey:info.key});
+      await post({do:"on", endpoint:sub.endpoint}); localStorage.setItem("on","1"); show();
+    }
+  }catch(e){ $("state").textContent = "That didn't work: "+e.message; }
+  finally{ $("toggle").disabled = false; }
+};
+$("test").onclick = async () => { try{ await post({do:"test"}); $("state").textContent = "Sent. It should arrive in a few seconds."; }catch(e){ $("state").textContent = "Couldn't send: "+e.message; } };
+$("close").onclick = () => $("panel").close();
+$("change").onclick = () => { localStorage.removeItem("link"); link = null; $("panel").close(); start(); };
+start();
+</script></body></html>
