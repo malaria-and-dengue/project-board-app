@@ -52,7 +52,8 @@ async function start(){
   if(can){ await keep(); reg = await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready; sub = await reg.pushManager.getSubscription(); }
 }
 $("save").onclick = () => { const m = LINK.exec($("link").value.trim()); if(!m){ $("bad").textContent = "That isn't a board link. Copy the whole link and paste it here."; return; } link = m[0]; localStorage.setItem("link", link); start(); };
-const show = () => { const on = !!sub && Notification.permission==="granted" && localStorage.getItem("on")==="1";
+const isOn = () => !!sub && Notification.permission==="granted" && localStorage.getItem("on")==="1";
+const show = () => { const on = isOn();
   $("toggle").textContent = on ? "Turn off" : "Turn on"; $("test").hidden = !on; $("state").textContent = !can ? "This browser can't show notifications. Use Chrome, and on an iPhone add the app to the Home Screen first." : on ? "On for this phone." : "Off for this phone."; $("toggle").hidden = !can; return on; };
 function lists(){
   const box = $("lists"); box.hidden = !info; if(!info) return;
@@ -94,15 +95,27 @@ addEventListener("message", e => {
   const d = e.data || {};
   if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); board.postMessage({pb:"app"}, boardAt); }
   else if(d.pb==="bell") openPanel();
+  else if(d.pb==="mutes" || d.pb==="mute") muting(d);
 });
-/* press and hold works here as on the board: the board takes the report */
-let hold = 0, at = null, held = false;
+/* the board's menu on one list asks what is muted, and switches that one list */
+async function muting(d){
+  try{
+    await load();
+    if(d.pb==="mute"){ const name = String(d.name), low = name.toLowerCase(), next = info.muted.filter(x => x.toLowerCase()!==low); if(d.off) next.push(name);
+      await post({do:"mute", lists:next}); info.muted = next; lists(); }
+    board.postMessage({pb:"mutes", muted:info.muted, on:isOn(), done:d.pb==="mute", name:String(d.name||"")}, boardAt);
+  }catch(x){ board.postMessage({pb:"mutes", failed:true}, boardAt); }
+}
+/* two fingers held report here as on the board: the board takes the report */
+let hold = 0, held = false, first = null; const touches = new Map();
 const stop = () => { clearTimeout(hold); hold = 0; };
-addEventListener("pointerdown", e => { held = false; stop(); if(!board || e.button || e.pointerType==="mouse" || !e.target.closest("header,#panel")) return;
-  const one = e.target.closest("button,label,h2,legend,p"), name = one ? one.textContent.trim().replace(/^🔔 /,"") : ""; at = [e.clientX, e.clientY];
-  hold = setTimeout(() => { held = true; hold = 0; if(navigator.vibrate) navigator.vibrate(20); if($("panel").open) $("panel").close(); board.postMessage({pb:"report", thing:name && name!=="Notifications" ? "Notifications › "+name : "Notifications"}, boardAt); }, 650); }, true);
-addEventListener("pointermove", e => { if(hold && Math.hypot(e.clientX-at[0], e.clientY-at[1])>10) stop(); }, true);
-["pointerup","pointercancel","scroll"].forEach(t => addEventListener(t, stop, true));
+addEventListener("pointerdown", e => { held = false; stop(); if(e.pointerType==="mouse") return; if(e.isPrimary) touches.clear(); touches.set(e.pointerId, [e.clientX, e.clientY]);
+  if(touches.size===1) first = e.target;
+  if(!board || touches.size!==2 || !first.closest("header,#panel")) return;
+  const one = first.closest("button,label,h2,legend,p"), name = one ? one.textContent.trim().replace(/^🔔 /,"") : "";
+  hold = setTimeout(() => { held = true; hold = 0; if(navigator.vibrate) navigator.vibrate(20); if($("panel").open) $("panel").close(); board.postMessage({pb:"report", thing:name && name!=="Notifications" ? "Notifications › "+name : "Notifications"}, boardAt); }, 600); }, true);
+addEventListener("pointermove", e => { const at = touches.get(e.pointerId); if(hold && at && Math.hypot(e.clientX-at[0], e.clientY-at[1])>10) stop(); }, true);
+["pointerup","pointercancel"].forEach(t => addEventListener(t, e => { touches.delete(e.pointerId); stop(); }, true)); addEventListener("scroll", stop, true);
 addEventListener("click", e => { if(!held) return; held = false; e.stopImmediatePropagation(); e.preventDefault(); }, true);
 addEventListener("contextmenu", e => { if(hold || held) e.preventDefault(); });
 start();
