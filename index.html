@@ -6,6 +6,8 @@
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
 [hidden]{display:none!important}
 #app{display:flex;flex-direction:column;height:100%}
+#app.bare{padding-top:env(safe-area-inset-top);background:var(--wine)}
+header,#panel{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 header{display:flex;justify-content:flex-end;background:var(--wine);padding:env(safe-area-inset-top) 4px 0}
 header button{min-height:48px;background:none;border:0;color:#fff;font:600 15px system-ui,sans-serif;padding:0 14px}
 iframe{flex:1;border:0;width:100%}
@@ -46,7 +48,7 @@ const post = async o => { const [url, k] = link.split("?k="); const a = await (a
 const keep = async () => (await caches.open("board")).put("link", new Response(link));
 async function start(){
   $("first").hidden = !!link; $("app").hidden = !link; if(!link) return;
-  if($("board").src!==link) $("board").src = link;
+  if($("board").src!==link){ awaitBoard(); $("board").src = link; }
   if(can){ await keep(); reg = await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready; sub = await reg.pushManager.getSubscription(); }
 }
 $("save").onclick = () => { const m = LINK.exec($("link").value.trim()); if(!m){ $("bad").textContent = "That isn't a board link. Copy the whole link and paste it here."; return; } link = m[0]; localStorage.setItem("link", link); start(); };
@@ -60,7 +62,8 @@ function lists(){
     c.onchange = async () => { info.muted = [...box.querySelectorAll("input")].filter(i => !i.checked).map(i => i.value); try{ await post({do:"mute", lists:info.muted}); }catch(e){ c.checked = !c.checked; $("state").textContent = "Not saved. Try again."; } }; }
 }
 const load = async () => { const a = await (await fetch(link+"&push=info", {cache:"no-store"})).json(); if(a.error) throw new Error(a.error); info = a; lists(); };
-$("bell").onclick = async () => { info = null; lists(); $("panel").showModal(); show(); try{ await load(); }catch(e){ $("state").textContent = "Can't reach the board just now."; } };
+const openPanel = async () => { if($("panel").open) return; info = null; lists(); $("panel").showModal(); show(); try{ await load(); }catch(e){ $("state").textContent = "Can't reach the board just now."; } };
+$("bell").onclick = openPanel;
 $("toggle").onclick = async () => {
   $("toggle").disabled = true;
   try{
@@ -77,6 +80,30 @@ $("toggle").onclick = async () => {
 };
 $("test").onclick = async () => { try{ await post({do:"test"}); $("state").textContent = "Sent. It should arrive in a few seconds."; }catch(e){ $("state").textContent = "Couldn't send: "+e.message; } };
 $("close").onclick = () => $("panel").close();
-$("change").onclick = () => { localStorage.removeItem("link"); link = null; $("panel").close(); start(); };
+$("change").onclick = () => { localStorage.removeItem("link"); link = null; $("board").removeAttribute("src"); $("panel").close(); start(); };
+
+/* The board has its own Notifications button. It says hello from inside the frame, and the bar up here goes away.
+   An older board, or one that didn't load, says nothing: then the bar stays (or comes back), so the settings are never out of reach */
+let board = null, boardAt = "", wait = 0;
+const bar = on => { document.querySelector("header").hidden = !on; $("app").classList.toggle("bare", !on); };
+function awaitBoard(){ board = null; clearTimeout(wait); const had = localStorage.getItem("bellInBoard")==="1"; bar(!had); if(had) wait = setTimeout(()=>bar(true), 15000); }
+addEventListener("message", e => {
+  if(!/^https:\/\/[\w-]+\.googleusercontent\.com$/.test(e.origin)) return;
+  const frame = $("board").contentWindow; let w = e.source; for(let i=0; i<5 && w && w!==frame && w!==w.parent; i++) w = w.parent;
+  if(!frame || w!==frame) return;
+  const d = e.data || {};
+  if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); board.postMessage({pb:"app"}, boardAt); }
+  else if(d.pb==="bell") openPanel();
+});
+/* press and hold works here as on the board: the board takes the report */
+let hold = 0, at = null, held = false;
+const stop = () => { clearTimeout(hold); hold = 0; };
+addEventListener("pointerdown", e => { held = false; stop(); if(!board || e.button || e.pointerType==="mouse" || !e.target.closest("header,#panel")) return;
+  const one = e.target.closest("button,label,h2,legend,p"), name = one ? one.textContent.trim().replace(/^🔔 /,"") : ""; at = [e.clientX, e.clientY];
+  hold = setTimeout(() => { held = true; hold = 0; if(navigator.vibrate) navigator.vibrate(20); if($("panel").open) $("panel").close(); board.postMessage({pb:"report", thing:name && name!=="Notifications" ? "Notifications › "+name : "Notifications"}, boardAt); }, 650); }, true);
+addEventListener("pointermove", e => { if(hold && Math.hypot(e.clientX-at[0], e.clientY-at[1])>10) stop(); }, true);
+["pointerup","pointercancel","scroll"].forEach(t => addEventListener(t, stop, true));
+addEventListener("click", e => { if(!held) return; held = false; e.stopImmediatePropagation(); e.preventDefault(); }, true);
+addEventListener("contextmenu", e => { if(hold || held) e.preventDefault(); });
 start();
 </script></body></html>
