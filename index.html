@@ -95,8 +95,11 @@ addEventListener("message", e => {
   const d = e.data || {};
   if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); board.postMessage({pb:"app"}, boardAt); }
   else if(d.pb==="bell") openPanel();
+  else if(d.pb==="color") paint(d.color);
   else if(d.pb==="mutes" || d.pb==="mute") muting(d);
 });
+/* the strip behind the clock and battery, and this page's buttons, in the color the board is showing. Kept, so the app opens in it */
+function paint(c){ if(!/^#[0-9a-f]{6}$/i.test(c)) return; document.documentElement.style.setProperty("--wine", c); document.querySelector('meta[name="theme-color"]').content = c; localStorage.setItem("color", c); }
 /* the board's menu on one list asks what is muted, and switches that one list */
 async function muting(d){
   try{
@@ -118,5 +121,6 @@ addEventListener("pointermove", e => { const at = touches.get(e.pointerId); if(h
 ["pointerup","pointercancel"].forEach(t => addEventListener(t, e => { touches.delete(e.pointerId); stop(); }, true)); addEventListener("scroll", stop, true);
 addEventListener("click", e => { if(!held) return; held = false; e.stopImmediatePropagation(); e.preventDefault(); }, true);
 addEventListener("contextmenu", e => { if(hold || held) e.preventDefault(); });
+paint(localStorage.getItem("color"));
 start();
 </script></body></html>
