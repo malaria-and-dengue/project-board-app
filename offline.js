@@ -1,0 +1,202 @@
+/* Offline use of the board. No AI, no libraries. The board page calls read and write as it always does; this keeps a copy of the tabs on the phone,
+   answers from it when there is no connection, keeps the changes, and sends them later. A change is never laid over someone else's newer one:
+   each waiting change remembers what the cells said before, and if they say something else by then, it is held and the person is asked.
+   send(body) posts to the board's script and resolves with its answer; it rejects only when the script can't be reached. db = {get(k), set(k,v)} */
+(function(root){
+"use strict";
+const GIDS = {Projects:1236865018, Steps:1605035102, Items:321460772, "Step history":1912075088, "Work calendar":1690918207, "Time off":103165555, Baselines:1203500066, Lists:900001, "List items":900002};
+/* the columns that say which row is which. A tab that isn't named here: the whole row */
+const KEYCOLS = {Projects:[0], Steps:[0,2], Items:[0,2], "Work calendar":[0,9], Lists:[0], "List items":[0,2]};
+const s = v => String(v===undefined||v===null ? "" : v).replace(/\r\n?/g,"\n").trim();
+const same = (a,b) => s(a)===s(b) || (s(a)!=="" && s(b)!=="" && !isNaN(Number(a)) && Number(a)===Number(b));
+const sameRow = (a,b) => { for(let i=0; i<Math.max(a.length,b.length); i++) if(!same(a[i],b[i])) return false; return true; };
+const keyOf = (tab,row) => { const c = KEYCOLS[tab]; if(c && c.every(i => s(row[i]))) return JSON.stringify(c.map(i => s(row[i])));
+  const all = row.map(s); while(all.length && !all[all.length-1]) all.pop(); return JSON.stringify(["row"].concat(all)); };
+const text = c => { const u = c && c.userEnteredValue; return !u ? "" : String(Object.values(u)[0]); };
+const cellOf = v => s(v)==="" ? {} : {userEnteredValue:{stringValue:String(v)}};
+const colNum = x => x.split("").reduce((n,c) => n*26+c.charCodeAt(0)-64, 0);
+const range = a1 => { const m = /^'?([^'!]+)'?!([A-Z]{1,2})(\d*):([A-Z]{1,2})(\d*)$/.exec(a1); return m && {tab:m[1], c0:colNum(m[2])-1, c1:colNum(m[4]), r0:Number(m[3])||1, r1:Number(m[5])||0}; };
+const trimRows = rows => { while(rows.length && !(rows[rows.length-1]||[]).some(x => s(x))) rows.pop(); return rows; };
+/* what a read answered goes into the copy */
+function patch(grid, r, got){
+  const rows = grid[r.tab] || (grid[r.tab] = []), end = r.r1 || Math.max(rows.length, r.r0-1+got.length);
+  for(let i=r.r0-1; i<end; i++){ const row = rows[i] || (rows[i] = []), from = got[i-r.r0+1]||[]; while(row.length<r.c0) row.push(""); for(let c=r.c0; c<r.c1; c++) row[c] = s(from[c-r.c0])===""  ? "" : String(from[c-r.c0]); }
+  for(let i=0; i<rows.length; i++) if(!rows[i]) rows[i] = [];
+  trimRows(rows);
+}
+const slice = (grid, r) => (grid[r.tab]||[]).slice(r.r0-1, r.r1||undefined).map(row => { const v = (row||[]).slice(r.c0, r.c1); while(v.length && !s(v[v.length-1])) v.pop(); return v; });
+const setCells = (rows, i, col, vals) => { const row = rows[i] || (rows[i] = []); while(row.length<col) row.push(""); vals.forEach((v,j) => { row[col+j] = v; }); for(let k=0; k<i; k++) if(!rows[k]) rows[k] = []; };
+
+/* ---------- A change, written down so that it can be laid onto the Sheet later ---------- */
+function record(grid, gids, requests){
+  const name = id => Object.keys(gids).find(n => gids[n]===id), ops = [];
+  for(const q of requests){
+    if(q.updateCells){
+      const u = q.updateCells, t = name(u.start.sheetId), rows = grid[t], i = u.start.rowIndex, col = u.start.columnIndex; if(!rows || !rows[i]) return null;
+      for(const line of u.rows){ const before = rows[i].slice(), cells = line.values, vals = cells.map(text); setCells(rows, i, col, vals);
+        ops.push({kind:"set", t, k:keyOf(t,before), after:keyOf(t,rows[i]), col, base:vals.map((x,j) => s(before[col+j])), vals, cells, label:label(t, before, rows[i])}); }
+    }else if(q.appendCells){
+      const t = name(q.appendCells.sheetId); if(!t || !grid[t]) return null;
+      for(const line of q.appendCells.rows){ const row = line.values.map(text); trimRows(grid[t]); grid[t].push(row.slice()); ops.push({kind:"add", t, row, cells:line.values, label:label(t, row, row)}); }
+    }else if(q.deleteDimension){
+      const d = q.deleteDimension.range, t = name(d.sheetId), rows = grid[t]; if(!rows || !rows[d.startIndex]) return null;
+      const gone = rows.splice(d.startIndex, 1)[0]; ops.push({kind:"del", t, k:keyOf(t,gone), row:gone, label:label(t, gone, gone)});
+    }else return null;
+  }
+  return ops;
+}
+function label(tab, a, b){ const i = {Projects:1, Steps:3, Items:7, "List items":3, Lists:1, "Step history":1}[tab]; return s(i===undefined ? "" : b[i]||a[i]) || tab; }
+/* Lines of different rows can go on their own; anything with an added step or a removed row stays together */
+function split(ops){
+  if(ops.some(o => o.kind==="del" || (o.kind==="add" && o.t!=="List items") || (o.kind==="set" && o.t!=="List items" && o.t!=="Lists"))) return [ops];
+  const by = new Map(); ops.forEach((o,n) => { const k = o.kind==="set" ? o.t+o.k : "add"+n; (by.get(k) || by.set(k,[]).get(k)).push(o); }); return [...by.values()];
+}
+
+/* ---------- Two new rows with one number ---------- */
+function renumber(rows, t, row){
+  const at = t==="Projects"||t==="Lists" ? 0 : 2, old = s(row[at]), taken = new Set(rows.map(r => s(r[at]) && (at ? s(r[0])+" " : "")+s(r[at]))), pre = at ? s(row[0])+" " : "";
+  const m = /^(P|[A-Z]+-)(\d+)$/.exec(old);
+  if(m){ const hi = Number(m[2])>9000, used = rows.filter(r => !at || s(r[0])===s(row[0])).map(r => (new RegExp("^"+m[1]+"(\\d+)$").exec(s(r[at]))||[])[1]).filter(Boolean).map(Number).filter(n => hi===(n>9000));
+    return m[1]+String(1+Math.max(hi?9000:0, ...used)).padStart(m[2].length,"0"); }
+  let n = 2; while(taken.has(pre+old+"-"+n)) n++; return old+"-"+n;
+}
+/* later changes that name the old number follow it */
+function follow(ops, ren){
+  for(const o of ops){ const pidAt = o.t==="Step history" ? 9 : 0, row = o.kind==="add" ? o.row : o.kind==="del" ? o.row : null;
+    const fix = k => { if(!k) return k; const a = JSON.parse(k); if(ren.project){ return JSON.stringify(a.map(x => x===ren.from ? ren.to : x)); } return a[0]===ren.pid && a[1]===ren.from && o.t===ren.t ? JSON.stringify([a[0], ren.to].concat(a.slice(2))) : k; };
+    o.k = fix(o.k); o.after = fix(o.after);
+    if(!row) continue;
+    const put = (i,v) => { row[i] = v; if(o.cells) o.cells[i] = cellOf(v); };
+    if(ren.project){ if(s(row[pidAt])===ren.from) put(pidAt, ren.to); }
+    else if(s(row[pidAt])===ren.pid){ if((o.t===ren.t || (ren.t==="Steps" && o.t==="Step history")) && s(row[2])===ren.from) put(2, ren.to);
+      if(ren.t==="Steps" && o.t==="Steps" && s(row[11]).includes(ren.from)) put(11, s(row[11]).replace(new RegExp("\\b"+ren.from+"\\b","g"), ren.to)); }
+  }
+}
+
+/* ---------- Laying one waiting change onto the Sheet as it is now ---------- */
+function replay(grid, gids, ops, rest, force){
+  const copy = {}, requests = [], clashes = [], done = new Set(); let sets = 0, moved = 0;
+  const tab = t => copy[t] || (copy[t] = (grid[t]||[]).map(r => r.slice()));
+  const find = (t,k) => tab(t).map((r,i) => i && keyOf(t,r)===k ? i : 0).filter(Boolean);
+  for(let n=0; n<ops.length; n++){ const o = ops[n], rows = tab(o.t), gid = gids[o.t];
+    if(o.kind==="add"){
+      const k = keyOf(o.t,o.row), hits = find(o.t,k);
+      if(hits.some(i => sameRow(rows[i], o.row))) continue;   /* it arrived already: the answer got lost on the way back */
+      if(o.t==="Step history" && done.has(s(o.row[9])+" "+s(o.row[2]))) continue;
+      if(hits.length && KEYCOLS[o.t] && !k.startsWith('["row",')){
+        if(o.t==="Lists" && same(rows[hits[0]][1], o.row[1])) continue;
+        if(o.t==="Work calendar"){ clashes.push({label:o.label, gone:true, fields:[]}); continue; }
+        const at = o.t==="Projects"||o.t==="Lists" ? 0 : 2, from = s(o.row[at]), ren = {t:o.t, pid:s(o.row[0]), from, to:renumber(rows, o.t, o.row), project:o.t==="Projects"};
+        follow(ops.slice(n), ren); follow(rest, ren); }
+      trimRows(rows); rows.push(o.row.slice()); requests.push({appendCells:{sheetId:gid, rows:[{values:o.cells}], fields:"userEnteredValue"}});
+    }else if(o.kind==="del"){
+      const hits = find(o.t,o.k); if(!hits.length) continue;
+      const i = hits.find(i => sameRow(rows[i], o.row)) || (force ? hits[0] : 0);
+      if(!i){ clashes.push({label:o.label, fields:[{col:-1, mine:"removed", theirs:"changed"}]}); continue; }
+      rows.splice(i,1); requests.push({deleteDimension:{range:{sheetId:gid, dimension:"ROWS", startIndex:i, endIndex:i+1}}});
+    }else{
+      sets++;
+      const fits = i => o.vals.every((v,j) => same(rows[i][o.col+j], v)), hits = find(o.t,o.k);
+      if(!hits.length){ if(find(o.t,o.after).some(fits)){ moved++; continue; } clashes.push({label:o.label, gone:true, fields:[]}); continue; }
+      const i = hits.find(x => o.vals.every((v,j) => same(rows[x][o.col+j], o.base[j]) || same(rows[x][o.col+j], v))) || hits[0], write = [], bad = [];
+      o.vals.forEach((v,j) => { const cur = rows[i][o.col+j], c = o.col+j; if(same(cur,v)) return;
+        if(!force && !same(cur,o.base[j])){
+          /* both of us finished it, on different days: theirs stands */
+          if(o.t!=="Lists" && c===4 && /^(done|dropped)/i.test(s(cur)) && s(cur).split(" ")[0]===s(v).split(" ")[0]) return;
+          if((o.t==="Steps"||o.t==="List items") && c===22 && s(cur) && s(v)) return;
+          bad.push({col:c, name:s((rows[0]||[])[c])||"Column "+(c+1), mine:s(v), theirs:s(cur)}); return; }
+        write.push(j); });
+      if(bad.length){ clashes.push({label:o.label, fields:bad}); continue; }
+      if(!write.length){ moved++; if(o.t==="Steps") done.add(s(rows[i][0])+" "+s(rows[i][2])); continue; }
+      /* neighbouring cells go as one piece, as the board sends them */
+      for(let a=0; a<write.length;){ let b = a; while(b+1<write.length && write[b+1]===write[b]+1) b++; const c0 = o.col+write[a], part = o.cells.slice(write[a], write[b]+1); setCells(rows, i, c0, part.map(text));
+        requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:c0}, rows:[{values:part}], fields:"userEnteredValue"}}); a = b+1; }
+    }
+  }
+  return {requests:clashes.length ? [] : requests, clashes, grid:clashes.length ? null : copy};
+}
+
+/* ---------- The part the page talks to ---------- */
+function engine(send, db, onState, patience = 6000){
+  const st = {queue:[], held:[], grid:{}, gids:{...GIDS}, stored:{}, offline:false, seq:0};
+  let chain = Promise.resolve(), writes = 0, refreshed = 0, sent = 0;
+  const ready = db.get("state").then(v => { if(v) Object.assign(st, v, {offline:false}); });
+  const save = () => db.set("state", st);
+  const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent});
+  const lock = f => (chain = chain.then(f, f));
+  const post = async (fn, args) => { try{ const a = await send({do:"call", fn, args}); if(a.error) return {error:{code:"tool_error", message:a.error}}; st.offline = false; return JSON.parse(a.answer); }catch(e){ st.offline = true; throw e; } };
+  const soon = (p, canSkip) => canSkip ? Promise.race([p, new Promise(ok => setTimeout(() => ok(null), patience))]) : p;
+  const tabNames = () => Object.keys(st.gids).filter(n => !/^jenea private/i.test(n));
+  const readAll = async () => { const names = tabNames().concat(Object.keys(st.grid).filter(n => !st.gids[n])), a = await post("read", [names.map(n => "'"+n+"'!A:AZ")]); if(a.error) throw new Error(a.error.text||a.error.message);
+    const g = {}; names.forEach((n,i) => { g[n] = a.ok[i].map(r => r.map(x => s(x)===""?"":String(x))); }); return g; };
+  /* a fresh copy of every tab, not more than once a minute, and not over a change that was made while it was being read */
+  async function refresh(now){
+    if(!now && Date.now()-refreshed<60000) return; refreshed = Date.now(); const at = writes;
+    try{ const g = await readAll(); if(at===writes && !st.queue.length){ st.grid = g; await save(); } }catch(e){ refreshed = 0; }
+    tell();
+  }
+  /* send what is waiting, oldest first */
+  async function drain(){
+    while(st.queue.length){
+      const b = st.queue[0]; let now;
+      try{ now = await readAll(); }catch(e){ return; }
+      const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force);
+      if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); await save(); continue; }
+      if(r.requests.length){ let a; try{ a = await post("write", [r.requests]); }catch(e){ return; }
+        /* the script said no. "moved" may only mean the row shifted as it was read: try twice more, then ask */
+        if(a.error){ b.tries = (b.tries||0)+1; if(b.tries<3){ await save(); continue; } st.held.push({...b, clashes:[{label:b.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue.shift(); await save(); continue; } }
+      st.queue.shift(); sent++; st.grid = Object.assign(now, r.grid); await save();
+    }
+    /* show the Sheet with what is still to come */
+    await refresh(true);
+  }
+  const sync = () => lock(async () => { await ready; const had = sent; if(st.queue.length) await drain(); tell(); return sent-had; });
+  async function read(ranges){
+    const rs = ranges.map(range), have = () => rs.every(r => r && st.grid[r.tab]), kept = () => ({ok:rs.map(r => r ? slice(st.grid, r) : [])});
+    /* with a change waiting, send it first. Known to be offline: don't keep the screen waiting for that */
+    if(st.queue.length){ const going = sync(); if(!st.offline) await soon(going, have()); }
+    if(!st.queue.length){
+      const at = writes, asked = post("read", [ranges]).then(async a => { if(a.ok && at===writes){ rs.forEach((r,i) => r && patch(st.grid, r, a.ok[i])); await save(); setTimeout(() => refresh(), 50); } tell(); return a; });
+      asked.catch(() => {});
+      /* a connection that is there but hardly moves: show the kept rows rather than wait */
+      try{ const a = await soon(asked, have()); if(a) return a; }catch(e){}
+    }
+    tell();
+    if(!Object.keys(st.grid).length) return {error:{code:"offline"}};
+    return kept();
+  }
+  function write(requests){
+    return lock(async () => {
+      writes++;
+      const grid = JSON.parse(JSON.stringify(st.grid)), ops = record(grid, st.gids, requests);
+      if(!st.queue.length){
+        try{ const a = await post("write", [requests]); if(a.ok){ if(ops) st.grid = grid; else refreshed = 0; await save(); } tell(); return a; }catch(e){}
+      }
+      if(!ops){ tell(); return {error:{code:"offline"}}; }
+      split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); st.grid = grid; await save(); tell();
+      return {ok:true};
+    }).then(a => { if(st.queue.length && !st.offline) sync(); return a; });
+  }
+  async function api(fn, args){
+    await ready; const rest = args.slice(1);   /* the page's first argument is its key; send() adds its own */
+    if(fn==="read") return read(rest[0]);
+    if(fn==="write") return write(rest[0]);
+    if(fn==="store"){ const [p, v] = rest[0], col = p.split("/")[0], l = st.stored[col] = (st.stored[col]||[]).filter(x => x.id!==p.slice(col.length+1)); l.push({id:p.slice(col.length+1), v}); 
+      try{ return await post(fn, rest); }catch(e){ (st.later = st.later||{})[p] = v; await save(); tell(); return {ok:true}; } }
+    if(fn==="stored"){ try{ await flushStored(); const a = await post(fn, rest); if(a.ok){ st.stored[rest[0]] = a.ok; await save(); } return a; }catch(e){ return {ok:st.stored[rest[0]]||[]}; } }
+    try{ return await post(fn, rest); }catch(e){ tell(); return {error:{code:"offline"}}; }
+  }
+  async function flushStored(){ for(const [p,v] of Object.entries(st.later||{})){ await post("store", [[p,v]]); delete st.later[p]; } }
+  return {
+    ready, state:st,
+    api:(fn, args) => api(fn, args).then(a => JSON.stringify(a)),
+    sync:() => flushStored().catch(() => {}).then(sync),
+    tables:t => { Object.assign(st.gids, t); return save(); },
+    fill:() => ready.then(() => refresh(true)),
+    /* the person chose: mine is written over theirs, or dropped */
+    choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; if(mine){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:true}); await save(); await drain(); } else { await save(); await refresh(true); } sent++; tell(); })
+  };
+}
+const api = {engine, record, replay, split, patch, slice, range, GIDS};
+if(typeof module!=="undefined") module.exports = api; else root.Offline = api;
+})(typeof self!=="undefined" ? self : this);

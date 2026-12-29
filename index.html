@@ -5,6 +5,9 @@
 :root{color-scheme:light dark;--wine:#5e1225;--bg:light-dark(#fbf9fa,#131314);--ink:light-dark(#1b1b1d,#e8e6e8)}
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
 [hidden]{display:none!important}
+#net{margin:0;padding:8px 12px;background:var(--wine);color:#fff;font-weight:600;text-align:center}
+#net button{min-height:40px;margin-left:8px;border:0;border-radius:20px;padding:0 16px;font:600 15px system-ui,sans-serif}
+.clash{border:1px solid currentColor;border-radius:12px;padding:12px;margin:12px 0}.clash p{margin:4px 0;overflow-wrap:anywhere}
 #app{display:flex;flex-direction:column;height:100%}
 #app.bare{padding-top:env(safe-area-inset-top);background:linear-gradient(var(--wine) env(safe-area-inset-top),var(--bg) 0)}
 header,#panel{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
@@ -29,6 +32,7 @@ label.row input{width:24px;height:24px;accent-color:var(--wine)}
 </main>
 <div id="app" hidden>
   <header><button id="bell" aria-haspopup="dialog">🔔 Notifications</button></header>
+  <p id="net" role="status" hidden></p>
   <iframe id="board" title="Board" allow="clipboard-write"></iframe>
 </div>
 <dialog id="panel" aria-labelledby="ph">
@@ -40,6 +44,13 @@ label.row input{width:24px;height:24px;accent-color:var(--wine)}
   <button class="big plain" id="change">Use a different link</button>
   <button class="big plain" id="close">Close</button>
 </dialog>
+<dialog id="clashes" aria-labelledby="ch">
+  <h2 id="ch">Changed in two places</h2>
+  <p>These changed on the board while your change was waiting. Pick which to keep.</p>
+  <div id="clashList"></div>
+  <button class="big plain" id="later">Decide later</button>
+</dialog>
+<script src="offline.js"></script>
 <script>
 const $ = id => document.getElementById(id), LINK = /^https:\/\/script\.google\.com\/(a\/[\w.-]+\/)?(a\/)?macros\/s\/[\w-]+\/exec\?k=[A-Za-z0-9]{40,}/;
 let link = localStorage.getItem("link"), info = null, sub = null, reg = null;
@@ -48,8 +59,68 @@ const post = async o => { const [url, k] = link.split("?k="); const a = await (a
 const keep = async () => (await caches.open("board")).put("link", new Response(link));
 async function start(){
   $("first").hidden = !!link; $("app").hidden = !link; if(!link) return;
-  if($("board").src!==link){ awaitBoard(); $("board").src = link; }
-  if(can){ await keep(); reg = await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready; sub = await reg.pushManager.getSubscription(); }
+  const worker = "serviceWorker" in navigator && "caches" in window;
+  if(worker){ await keep(); reg = await navigator.serviceWorker.register("sw.js"); await navigator.serviceWorker.ready; }
+  await openBoard(worker);
+  if(can){ sub = await reg.pushManager.getSubscription(); }
+}
+
+/* ---------- The board itself. The app keeps the page and the rows, so it opens and takes changes with no connection ---------- */
+const db = (() => { const open = new Promise((ok,no) => { const r = indexedDB.open("board",1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  const run = async (mode, f) => { const d = await open; return new Promise((ok,no) => { const t = d.transaction("kv", mode), q = f(t.objectStore("kv")); t.oncomplete = () => ok(q.result); t.onerror = () => no(t.error); }); };
+  return {get:k => run("readonly", o => o.get(k)), set:(k,v) => run("readwrite", o => o.put(v,k))}; })();
+const send = async o => { const [url, k] = link.split("?k="), stop = new AbortController(), t = setTimeout(() => stop.abort(), o.fn==="write" ? 40000 : 20000);
+  try{ if(!navigator.onLine) throw new Error("offline"); return await (await fetch(url, {method:"POST", body:JSON.stringify({k, ...o}), signal:stop.signal})).json(); } finally{ clearTimeout(t); } };
+let engine = null, seen = 0;
+function netState(x){
+  const box = $("net"), n = x.waiting, held = x.held.length;
+  box.textContent = held ? held+(held===1 ? " change needs" : " changes need")+" your choice" : n ? (x.offline ? "Offline. " : "")+n+(n===1 ? " change" : " changes")+" waiting to send" : x.offline ? "Offline. You can still make changes." : "";
+  box.hidden = !box.textContent;
+  if(held){ const b = document.createElement("button"); b.textContent = "Choose"; b.onclick = showClashes; box.append(b); }
+}
+const plain = v => v==="" ? "(empty)" : v;
+function showClashes(){
+  const list = $("clashList"); list.replaceChildren();
+  for(const b of engine.state.held){ const card = document.createElement("div"); card.className = "clash";
+    const line = (tag, t) => { const e = document.createElement(tag); e.textContent = t; card.append(e); return e; };
+    for(const c of b.clashes){ line("p", c.label).style.fontWeight = "700";
+      if(c.refused) line("p", c.refused); else if(c.gone) line("p", "It was removed or moved on the board.");
+      for(const f of c.fields){ if(f.col<0){ line("p", "You removed it. It has changed on the board since."); continue; } line("p", f.name+": yours is "+plain(f.mine)+". The board says "+plain(f.theirs)+"."); } }
+    const gone = b.clashes.some(c => c.gone || c.refused);
+    for(const [t, mine] of gone ? [["Drop my change", false]] : [["Keep mine", true], ["Keep the board's", false]]){ const btn = line("button", t); btn.className = mine ? "big" : "big plain";
+      btn.onclick = async () => { card.querySelectorAll("button").forEach(x => x.disabled = true); btn.textContent = "Working…"; await engine.choose(b.id, mine); if(engine.state.held.length) showClashes(); else { $("clashes").close(); reload(); } }; }
+    list.append(card); }
+  if(!$("clashes").open) $("clashes").showModal();
+}
+$("later").onclick = () => $("clashes").close();
+window.boardHost = (fn, args) => engine.api(fn, args);
+/* after waiting changes went out, show the board as it now is, unless the person is in the middle of something */
+function reload(){ const w = $("board").contentWindow, d = $("board").contentDocument; if(!d) return; const a = d.activeElement; if(d.querySelector("dialog[open]") || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.value)) return; w.location.reload(); }
+const sendWaiting = async () => { if(engine && await engine.sync()) reload(); };
+addEventListener("online", sendWaiting); addEventListener("offline", () => engine && netState({offline:true, waiting:engine.state.queue.length, held:engine.state.held}));
+document.addEventListener("visibilitychange", () => { if(!document.hidden) sendWaiting(); });
+setInterval(() => { if(engine && (engine.state.queue.length || engine.state.offline) && !document.hidden) sendWaiting(); }, 20000);
+/* the newest board page from the script, kept on the phone. false: this script can't give it */
+async function fetchPage(){
+  const a = await send({do:"page"}); if(!a.html || !a.html.includes("window.BOOT")) return false;
+  await engine.tables(a.tabs||{});
+  const html = a.html.replace("<body>", () => '<body><script src="shim.js"><\/script>'), c = await caches.open("board"), had = await c.match("page"), old = had && await had.text();
+  await c.put("page", new Response(html, {headers:{"content-type":"text/html; charset=utf-8"}}));
+  return old===html ? "same" : old ? "new" : "first";
+}
+const direct = () => { if($("board").getAttribute("src")!==link){ awaitBoard(); $("board").src = link; } };
+const fromPhone = () => { awaitBoard(); $("board").src = "board.html"; };
+async function openBoard(worker){
+  if($("board").hasAttribute("src")) return;
+  if(!worker || !window.indexedDB) return direct();
+  if(!navigator.serviceWorker.controller) await new Promise(ok => { navigator.serviceWorker.addEventListener("controllerchange", ok, {once:true}); setTimeout(ok, 3000); });
+  if(!navigator.serviceWorker.controller) return direct();
+  engine = Offline.engine(send, db, netState); await engine.ready;
+  if(await (await caches.open("board")).match("page")){ fromPhone(); netState({offline:!navigator.onLine, waiting:engine.state.queue.length, held:engine.state.held});
+    fetchPage().then(r => { if(r==="new") reload(); }).catch(() => {}); sendWaiting(); return; }
+  let got = false; try{ got = await fetchPage(); }catch(e){}
+  if(!got) return direct();
+  fromPhone(); engine.fill();
 }
 $("save").onclick = () => { const m = LINK.exec($("link").value.trim()); if(!m){ $("bad").textContent = "That isn't a board link. Copy the whole link and paste it here."; return; } link = m[0]; localStorage.setItem("link", link); start(); };
 const isOn = () => !!sub && Notification.permission==="granted" && localStorage.getItem("on")==="1";
@@ -81,7 +152,11 @@ $("toggle").onclick = async () => {
 };
 $("test").onclick = async () => { try{ await post({do:"test"}); $("state").textContent = "Sent. It should arrive in a few seconds."; }catch(e){ $("state").textContent = "Couldn't send: "+e.message; } };
 $("close").onclick = () => $("panel").close();
-$("change").onclick = () => { localStorage.removeItem("link"); link = null; $("board").removeAttribute("src"); $("panel").close(); start(); };
+$("change").onclick = async () => {
+  if(engine && (engine.state.queue.length || engine.state.held.length) && !confirm("Some changes haven't been sent yet. Changing the link loses them.")) return;
+  localStorage.removeItem("link"); link = null; $("board").removeAttribute("src"); $("panel").close();
+  if(engine){ engine = null; await db.set("state", null); await (await caches.open("board")).delete("page"); }
+  netState({waiting:0, held:[]}); start(); };
 
 /* The board has its own Notifications button. It says hello from inside the frame, and the bar up here goes away.
    An older board, or one that didn't load, says nothing: then the bar stays (or comes back), so the settings are never out of reach */
@@ -89,7 +164,7 @@ let board = null, boardAt = "", wait = 0;
 const bar = on => { document.querySelector("header").hidden = !on; $("app").classList.toggle("bare", !on); };
 function awaitBoard(){ board = null; clearTimeout(wait); const had = localStorage.getItem("bellInBoard")==="1"; bar(!had); if(had) wait = setTimeout(()=>bar(true), 15000); }
 addEventListener("message", e => {
-  if(!/^https:\/\/[\w-]+\.googleusercontent\.com$/.test(e.origin)) return;
+  if(e.origin!==location.origin && !/^https:\/\/[\w-]+\.googleusercontent\.com$/.test(e.origin)) return;
   const frame = $("board").contentWindow; let w = e.source; for(let i=0; i<5 && w && w!==frame && w!==w.parent; i++) w = w.parent;
   if(!frame || w!==frame) return;
   const d = e.data || {};

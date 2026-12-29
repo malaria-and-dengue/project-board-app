@@ -1,5 +1,16 @@
-/* Shows the notification. The push is empty: ask the board's script what happened */
-self.addEventListener("install", () => self.skipWaiting());
+/* Keeps the app and the board page on the phone, so both open with no connection. And shows the notification: the push is empty, so ask the board's script what happened */
+const SHELL = ["./", "index.html", "offline.js", "shim.js", "manifest.json", "icon-192.png", "icon-512.png", "badge.png"];
+self.addEventListener("install", e => e.waitUntil(caches.open("shell").then(c => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting())));
+self.addEventListener("fetch", e => {
+  const r = e.request, u = new URL(r.url); if(r.method!=="GET") return;
+  if(u.origin===location.origin && u.pathname.endsWith("/board.html")) return e.respondWith(caches.open("board").then(c => c.match("page")).then(p => p || new Response("", {status:404})));
+  const font = /^fonts\.(googleapis|gstatic)\.com$/.test(u.host);
+  if(u.origin!==location.origin && !font) return;
+  /* the app's own files: the newest when there is a connection, the kept copy when there isn't. Fonts never change */
+  e.respondWith((async () => { const c = await caches.open("shell"), had = await c.match(r, {ignoreSearch:!font});
+    if(font && had) return had;
+    try{ const got = await fetch(r); if(got.ok || got.type==="opaque") await c.put(r, got.clone()); return got; }catch(x){ if(had) return had; throw x; } })());
+});
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("push", e => e.waitUntil((async () => {
   let m = {title:"Project Board", body:"Something changed on the board."};
