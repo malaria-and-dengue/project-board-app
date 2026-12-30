@@ -7,9 +7,9 @@ self.addEventListener("fetch", e => {
   const font = /^fonts\.(googleapis|gstatic)\.com$/.test(u.host);
   if(u.origin!==location.origin && !font) return;
   /* the app's own files: the newest when there is a connection, the kept copy when there isn't. Fonts never change */
-  e.respondWith((async () => { const c = await caches.open("shell"), had = await c.match(r, {ignoreSearch:!font});
+  e.respondWith((async () => { const c = await caches.open("shell"), at = font ? r : u.origin+u.pathname, had = await c.match(at);   /* one copy, whatever follows the ? */
     if(font && had) return had;
-    try{ const got = await fetch(r); if(got.ok || got.type==="opaque") await c.put(r, got.clone()); return got; }catch(x){ if(had) return had; throw x; } })());
+    try{ const got = await fetch(r); if(got.ok || got.type==="opaque") await c.put(at, got.clone()); return got; }catch(x){ if(had) return had; throw x; } })());
 });
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("push", e => e.waitUntil((async () => {

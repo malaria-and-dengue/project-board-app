@@ -177,9 +177,11 @@ $("change").onclick = async () => {
 /* The board has its own Notifications button. It says hello from inside the frame, and the bar up here goes away.
    An older board, or one that didn't load, says nothing: then the bar stays (or comes back), so the settings are never out of reach */
 let board = null, boardAt = "", wait = 0;
-/* where a tapped notification leads. Kept until the board has said hello */
-let wanted = (/^#go=(l-[\w-]+)$/.exec(location.hash)||[])[1]||"";
-if(wanted) history.replaceState(null, "", location.pathname+location.search);
+/* where a tap on the phone's widget, or on a notification, leads ("#go=..."). Kept until the board has said hello.
+   The widget opens "?v=2#go=...", the address this page gives itself, so an app that is already open only gets the new "#go=" and opens it at once */
+let wanted = "";
+const asked = () => { const m = /^#go=(l-[\w-]+)$/.exec(location.hash); if(m) wanted = m[1]; if(m || location.search!=="?v=2") history.replaceState(null, "", location.pathname+"?v=2"); };
+asked(); addEventListener("hashchange", () => { asked(); lead(); });
 const lead = () => { if(wanted && board){ board.postMessage({pb:"go", to:wanted}, boardAt); wanted = ""; } };
 if("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if(e.data && /^l-[\w-]+$/.test(e.data.go)){ wanted = e.data.go; lead(); } });
 const bar = on => { document.querySelector("header").hidden = !on; $("app").classList.toggle("bare", !on); };
