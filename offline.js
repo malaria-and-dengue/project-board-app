@@ -6,12 +6,16 @@
 "use strict";
 const GIDS = {Projects:1236865018, Steps:1605035102, Items:321460772, "Step history":1912075088, "Work calendar":1690918207, "Time off":103165555, Baselines:1203500066, Lists:900001, "List items":900002, "Baby log":900008};
 /* the columns that say which row is which. A tab that isn't named here: the whole row */
-const KEYCOLS = {Projects:[0], Steps:[0,2], Items:[0,2], "Work calendar":[0,9], Lists:[0], "List items":[0,2], "Baby log":[0]};
+const KEYCOLS = {Projects:[0], Steps:[0,2], Items:[0,2], "Work calendar":[0,9], Lists:[0], "List items":[2], "Baby log":[0]};
+/* the columns the script checks to see a row is still the one the page meant (writeFor_ in Code.gs has the same) */
+const WHICH = {Projects:[0], Steps:[0,2], Items:[0,2], Lists:[0], "List items":[2], "Step history":[2,3,9], Baselines:[0,3], "Baby log":[0]};
 const s = v => String(v===undefined||v===null ? "" : v).replace(/\r\n?/g,"\n").trim();
 const same = (a,b) => s(a)===s(b) || (s(a)!=="" && s(b)!=="" && !isNaN(Number(a)) && Number(a)===Number(b));
 const sameRow = (a,b) => { for(let i=0; i<Math.max(a.length,b.length); i++) if(!same(a[i],b[i])) return false; return true; };
-const keyOf = (tab,row) => { const c = KEYCOLS[tab]; if(c && c.every(i => s(row[i]))) return JSON.stringify(c.map(i => s(row[i])));
-  const all = row.map(s); while(all.length && !all[all.length-1]) all.pop(); return JSON.stringify(["row"].concat(all)); };
+const rowKey = row => { const all = row.map(s); while(all.length && !all[all.length-1]) all.pop(); return JSON.stringify(["row"].concat(all)); };
+const keyOf = (tab,row) => { const c = KEYCOLS[tab]; return c && c.every(i => s(row[i])) ? JSON.stringify(c.map(i => s(row[i]))) : rowKey(row); };
+/* a change that waited since before list lines went by their ID still names the whole row */
+const isRow = (tab,row,k) => keyOf(tab,row)===k || (k.startsWith('["row",') && rowKey(row)===k);
 const text = c => { const u = c && c.userEnteredValue; return !u ? "" : String(Object.values(u)[0]); };
 const cellOf = v => s(v)==="" ? {} : {userEnteredValue:{stringValue:String(v)}};
 const colNum = x => x.split("").reduce((n,c) => n*26+c.charCodeAt(0)-64, 0);
@@ -45,6 +49,14 @@ function record(grid, gids, requests){
   }
   return ops;
 }
+/* does a change name a row (was) that is no longer at that place in the kept copy? The script checks the same when the change goes straight to it,
+   but a change kept for later is matched by what is at that place now */
+function moved(grid, gids, requests){
+  const name = id => Object.keys(gids).find(n => gids[n]===id), now = {};
+  return requests.some(q => { const at = q.updateCells ? {id:q.updateCells.start.sheetId, row:q.updateCells.start.rowIndex} : q.deleteDimension ? {id:q.deleteDimension.range.sheetId, row:q.deleteDimension.range.startIndex} : null;
+    if(!at) return false; const t = name(at.id); if(!t || !grid[t]) return false; const rows = now[t] || (now[t] = grid[t].slice()), r = rows[at.row]||[];
+    const no = Array.isArray(q.was) && WHICH[t] && WHICH[t].some((c,j) => !same(r[c], q.was[j])); if(q.deleteDimension) rows.splice(at.row, 1); return !!no; });
+}
 function label(tab, a, b){ const i = {Projects:1, Steps:3, Items:7, "List items":3, Lists:1, "Step history":1}[tab]; return s(i===undefined ? "" : b[i]||a[i]) || tab; }
 /* Lines of different rows can go on their own; anything with an added step or a removed row stays together */
 function split(ops){
@@ -65,7 +77,13 @@ function follow(ops, ren){
   for(const o of ops){ const pidAt = o.t==="Step history" ? 9 : 0, row = o.kind==="add" ? o.row : o.kind==="del" ? o.row : null;
     const fix = k => { if(!k) return k; const a = JSON.parse(k); if(ren.project){ return JSON.stringify(a.map(x => x===ren.from ? ren.to : x)); } return a[0]===ren.pid && a[1]===ren.from && o.t===ren.t ? JSON.stringify([a[0], ren.to].concat(a.slice(2))) : k; };
     o.k = fix(o.k); o.after = fix(o.after);
-    if(!row) continue;
+    if(!row){
+      /* a change to cells: a link to the new task, or a move into the new project, names the old number too */
+      if(o.kind!=="set" || o.t!=="Steps") continue;
+      const fixAt = (col, f) => { const j = col-o.col; if(j<0 || j>=o.vals.length) return; const v = f(s(o.vals[j])); o.base[j] = f(s(o.base[j])); if(v!==s(o.vals[j])){ o.vals[j] = v; o.cells[j] = cellOf(v); } };
+      if(ren.project) fixAt(0, v => v===ren.from ? ren.to : v);
+      else if(ren.t==="Steps" && o.k && JSON.parse(o.k)[0]===ren.pid) fixAt(11, v => v.replace(new RegExp("\\b"+ren.from+"\\b","g"), ren.to));
+      continue; }
     const put = (i,v) => { row[i] = v; if(o.cells) o.cells[i] = cellOf(v); };
     if(ren.project){ if(s(row[pidAt])===ren.from) put(pidAt, ren.to); }
     else if(s(row[pidAt])===ren.pid){ if((o.t===ren.t || (ren.t==="Steps" && o.t==="Step history")) && s(row[2])===ren.from) put(2, ren.to);
@@ -74,45 +92,58 @@ function follow(ops, ren){
 }
 
 /* ---------- Laying one waiting change onto the Sheet as it is now ---------- */
-function replay(grid, gids, ops, rest, force){
+function replay(grid, gids, ops, rest, force, renamed){
   const copy = {}, requests = [], clashes = [], done = new Set(); let sets = 0, moved = 0;
   const tab = t => copy[t] || (copy[t] = (grid[t]||[]).map(r => r.slice()));
-  const find = (t,k) => tab(t).map((r,i) => i && keyOf(t,r)===k ? i : 0).filter(Boolean);
+  const find = (t,k) => tab(t).map((r,i) => i && isRow(t,r,k) ? i : 0).filter(Boolean);
+  const mine = force===true, theirs = force==="theirs";   /* what the person picked, when asked */
   for(let n=0; n<ops.length; n++){ const o = ops[n], rows = tab(o.t), gid = gids[o.t];
     if(o.kind==="add"){
       const k = keyOf(o.t,o.row), hits = find(o.t,k);
       if(hits.some(i => sameRow(rows[i], o.row))) continue;   /* it arrived already: the answer got lost on the way back */
+      if(hits.length && (o.t==="List items" || o.t==="Baby log") && s(o.row[KEYCOLS[o.t][0]])) continue;   /* their IDs are made at random, so it is this one, changed since */
       if(o.t==="Step history" && done.has(s(o.row[9])+" "+s(o.row[2]))) continue;
       if(hits.length && KEYCOLS[o.t] && !k.startsWith('["row",')){
         if(o.t==="Lists" && same(rows[hits[0]][1], o.row[1])) continue;
-        if(o.t==="Work calendar"){ clashes.push({label:o.label, gone:true, fields:[]}); continue; }
+        if(o.t==="Work calendar"){ if(!theirs) clashes.push({label:o.label, gone:true, fields:[]}); continue; }
         const at = o.t==="Projects"||o.t==="Lists" ? 0 : 2, from = s(o.row[at]), ren = {t:o.t, pid:s(o.row[0]), from, to:renumber(rows, o.t, o.row), project:o.t==="Projects"};
-        follow(ops.slice(n), ren); follow(rest, ren); }
+        follow(ops, ren); follow(rest, ren); if(renamed && o.t==="Steps") renamed.add(ren.pid+" "+ren.from);
+        /* a link to it may have been written before it: start over, with the new number everywhere */
+        if(n) return replay(grid, gids, ops, rest, force, renamed); }
       trimRows(rows); rows.push(o.row.slice()); requests.push({appendCells:{sheetId:gid, rows:[{values:o.cells}], fields:"userEnteredValue"}});
     }else if(o.kind==="del"){
       const hits = find(o.t,o.k); if(!hits.length) continue;
-      const i = hits.find(i => sameRow(rows[i], o.row)) || (force ? hits[0] : 0);
-      if(!i){ clashes.push({label:o.label, fields:[{col:-1, mine:"removed", theirs:"changed"}]}); continue; }
+      const i = hits.find(i => sameRow(rows[i], o.row)) || (mine ? hits[0] : 0);
+      if(!i){ if(!theirs) clashes.push({label:o.label, fields:[{col:-1, mine:"removed", theirs:"changed"}]}); continue; }
       rows.splice(i,1); requests.push({deleteDimension:{range:{sheetId:gid, dimension:"ROWS", startIndex:i, endIndex:i+1}}});
     }else{
       sets++;
       const fits = i => o.vals.every((v,j) => same(rows[i][o.col+j], v)), hits = find(o.t,o.k);
-      if(!hits.length){ if(find(o.t,o.after).some(fits)){ moved++; continue; } clashes.push({label:o.label, gone:true, fields:[]}); continue; }
+      if(!hits.length){ if(find(o.t,o.after).some(fits)){ moved++; continue; } if(!theirs) clashes.push({label:o.label, gone:true, fields:[]}); continue; }
       const i = hits.find(x => o.vals.every((v,j) => same(rows[x][o.col+j], o.base[j]) || same(rows[x][o.col+j], v))) || hits[0], write = [], bad = [];
+      /* a task moved to another project, where someone else's now has its number: it takes the next one, as a new task does */
+      let extra = null;
+      if(o.t==="Steps"){ const will = c => { const j = c-o.col; return j>=0 && j<o.vals.length ? s(o.vals[j]) : s(rows[i][c]); }, pid = will(0), id = will(2);
+        if((pid!==s(rows[i][0]) || id!==s(rows[i][2])) && rows.some((r,x) => x && x!==i && s(r[0])===pid && s(r[2])===id)){
+          const ren = {t:o.t, pid, from:id, to:renumber(rows, o.t, [pid,"",id]), project:false};
+          if(2>=o.col && 2<o.col+o.vals.length){ o.vals[2-o.col] = ren.to; o.cells[2-o.col] = cellOf(ren.to); } else extra = ren.to;
+          o.after = JSON.stringify([pid, ren.to]); follow(ops.slice(n+1), ren); follow(rest, ren); } }
       o.vals.forEach((v,j) => { const cur = rows[i][o.col+j], c = o.col+j; if(same(cur,v)) return;
-        if(!force && !same(cur,o.base[j])){
+        if(!mine && !same(cur,o.base[j])){
           /* both of us finished it, on different days: theirs stands */
           if(o.t!=="Lists" && c===4 && /^(done|dropped)/i.test(s(cur)) && s(cur).split(" ")[0]===s(v).split(" ")[0]) return;
           /* both phones stopped the same feed or sleep: the first stop stands */
-          if(o.t==="Baby log" && c===3 && s(cur) && s(v)) return;
+          if(o.t==="Baby log" && c===3 && s(cur) && s(v) && !s(o.base[j])) return;
           if((o.t==="Steps"||o.t==="List items") && c===22 && s(cur) && s(v)) return;
           bad.push({col:c, name:s((rows[0]||[])[c])||"Column "+(c+1), mine:s(v), theirs:s(cur)}); return; }
         write.push(j); });
-      if(bad.length){ clashes.push({label:o.label, fields:bad}); continue; }
+      if(bad.length){ if(!theirs){ clashes.push({label:o.label, fields:bad}); continue; }
+        if(o.t==="Steps" && bad.some(f => f.col===4)) done.add(s(rows[i][0])+" "+s(rows[i][2])); }   /* theirs stands; the rest of the change still goes */
       if(!write.length){ moved++; if(o.t==="Steps") done.add(s(rows[i][0])+" "+s(rows[i][2])); continue; }
       /* neighbouring cells go as one piece, as the board sends them */
       for(let a=0; a<write.length;){ let b = a; while(b+1<write.length && write[b+1]===write[b]+1) b++; const c0 = o.col+write[a], part = o.cells.slice(write[a], write[b]+1); setCells(rows, i, c0, part.map(text));
         requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:c0}, rows:[{values:part}], fields:"userEnteredValue"}}); a = b+1; }
+      if(extra){ setCells(rows, i, 2, [extra]); requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:2}, rows:[{values:[cellOf(extra)]}], fields:"userEnteredValue"}}); }
     }
   }
   return {requests:clashes.length ? [] : requests, clashes, grid:clashes.length ? null : copy};
@@ -122,7 +153,10 @@ function replay(grid, gids, ops, rest, force){
 function engine(send, db, onState, patience = 6000){
   const st = {queue:[], held:[], grid:{}, gids:{...GIDS}, stored:{}, offline:false, seq:0};
   let chain = Promise.resolve(), writes = 0, refreshed = 0, sent = 0;
-  const ready = db.get("state").then(v => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}}); });   /* a tab added since this phone last saved */
+  const renumbered = new Set();   /* tasks that took a new number while being sent, until the page has read them again */
+  const ready = db.get("state").then(async v => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}});
+    /* the app was closed while a change was on its way: whether it arrived isn't known, so it waits like any other. One that did arrive is not repeated */
+    const left = await db.get("sending"); if(left){ split(left).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); await db.set("state", st); await db.set("sending", null); } });   /* a tab added since this phone last saved */
   const save = () => db.set("state", st);
   const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent, refused:st.queue.length ? st.refused||"" : ""});
   /* Google wouldn't save it (a full account): the change stays in line, and is tried again every few minutes, not all the time */
@@ -146,9 +180,10 @@ function engine(send, db, onState, patience = 6000){
     while(st.queue.length){
       const b = st.queue[0]; let now;
       try{ now = await readAll(); }catch(e){ return; }
-      const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force);
+      const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
       if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); await save(); continue; }
-      if(r.requests.length){ let a; try{ a = await post("write", [r.requests]); }catch(e){ return; }
+      if(r.requests.length){ let a; await save();   /* with any new number, in case the app closes before the answer */
+        try{ a = await post("write", [r.requests]); }catch(e){ return; }
         /* the script said no. "moved" may only mean the row shifted as it was read: try twice more, then ask */
         if(refused(a)){ st.refused = a.error.text; tried = Date.now(); await save(); return; }
         if(a.error){ b.tries = (b.tries||0)+1; if(b.tries<3){ await save(); continue; } st.held.push({...b, clashes:[{label:b.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue.shift(); await save(); continue; } }
@@ -159,6 +194,7 @@ function engine(send, db, onState, patience = 6000){
   }
   const sync = now => lock(async () => { await ready; const had = sent; if(st.queue.length && (now || !st.refused || Date.now()-tried>=AGAIN)) await drain(); tell(); return sent-had; });
   async function read(ranges){
+    const seenNew = () => { if(!st.queue.length && ranges.some(r => /^'?Steps'?!/.test(r))) renumbered.clear(); };   /* the page is about to see the rows as they are */
     const rs = ranges.map(range), have = () => rs.every(r => r && st.grid[r.tab]), kept = () => ({ok:rs.map(r => r ? slice(st.grid, r) : [])});
     /* with a change waiting, send it first. Known to be offline: don't keep the screen waiting for that */
     if(st.queue.length){ const going = sync(); if(!st.offline && !st.refused) await soon(going, have()); }
@@ -166,24 +202,26 @@ function engine(send, db, onState, patience = 6000){
       const at = writes, asked = post("read", [ranges]).then(async a => { if(a.ok && at===writes){ rs.forEach((r,i) => r && patch(st.grid, r, a.ok[i])); await save(); setTimeout(() => refresh(), 50); } tell(); return a; });
       asked.catch(() => {});
       /* a connection that is there but hardly moves: show the kept rows rather than wait */
-      try{ const a = await soon(asked, have()); if(a) return a; }catch(e){}
+      try{ const a = await soon(asked, have()); if(a){ if(a.ok) seenNew(); return a; } }catch(e){}
     }
     tell();
     if(!Object.keys(st.grid).length) return {error:{code:"offline"}};
-    return kept();
+    seenNew(); return kept();
   }
   function write(requests){
     return lock(async () => {
       writes++;
+      if(moved(st.grid, st.gids, requests) || requests.some(q => q.was && (q.updateCells ? q.updateCells.start : q.deleteDimension.range).sheetId===st.gids.Steps && renumbered.has(s(q.was[0])+" "+s(q.was[1])))) return {error:{code:"moved"}};   /* the page read before rows shifted here */
       const grid = JSON.parse(JSON.stringify(st.grid)), ops = record(grid, st.gids, requests);
       if(!st.queue.length){
+        if(ops) await db.set("sending", ops);
         try{ const a = await post("write", [requests]);
           if(refused(a) && ops){ st.refused = a.error.text; tried = Date.now(); }   /* kept below, to be sent later */
-          else{ if(a.ok){ st.refused = ""; if(ops) st.grid = grid; else refreshed = 0; await save(); } tell(); return a; }
+          else{ if(a.ok){ st.refused = ""; if(ops) st.grid = grid; else refreshed = 0; await save(); } if(ops) await db.set("sending", null); tell(); return a; }
         }catch(e){}
       }
       if(!ops){ tell(); return {error:{code:"offline"}}; }
-      split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); st.grid = grid; await save(); tell();
+      split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); st.grid = grid; await save(); await db.set("sending", null); tell();
       return {ok:true};
     }).then(a => { if(st.queue.length && !st.offline && !st.refused) sync(); return a; });
   }
@@ -206,7 +244,9 @@ function engine(send, db, onState, patience = 6000){
     tables:t => { Object.assign(st.gids, t); return save(); },
     fill:() => ready.then(() => refresh(true)),
     /* the person chose: mine is written over theirs, or dropped */
-    choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; st.refused = ""; if(mine){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:true}); await save(); await drain(); } else { await save(); await refresh(true); } sent++; tell(); })
+    choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; st.refused = "";
+      /* keeping the board's version drops only what clashed: the rest of what was done still goes. A change the board refused is dropped whole */
+      if(mine || !b.clashes.some(c => c.refused)){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:mine ? true : "theirs"}); await save(); await drain(); } else { await save(); await refresh(true); } sent++; tell(); })
   };
 }
 const api = {engine, record, replay, split, patch, slice, range, GIDS};

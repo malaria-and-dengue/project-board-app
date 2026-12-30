@@ -98,14 +98,19 @@ function showClashes(){
 $("later").onclick = () => $("clashes").close();
 window.boardHost = (fn, args) => engine.api(fn, args);
 /* after waiting changes went out, show the board as it now is, unless the person is in the middle of something */
-function reload(){ const w = $("board").contentWindow, d = $("board").contentDocument; if(!d) return; const a = d.activeElement; if(d.querySelector("dialog[open]") || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.value)) return; w.location.reload(); }
+/* is anything on the page that a reload would lose: a box open, words typed, a tick or picture not sent yet? */
+function busy(){ const w = $("board").contentWindow, d = $("board").contentDocument; if(!d) return true; const a = d.activeElement;
+  if((w.boardHolding && w.boardHolding()) || d.querySelector("dialog[open]") || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.value)) return true;
+  return [...d.querySelectorAll("textarea, input:not([type=checkbox]):not([type=radio]):not([type=date])")].some(x => x.getClientRects().length && x.value && x.value!==x.defaultValue); }
+let again = 0;
+function reload(){ clearTimeout(again); if(!$("board").contentDocument) return; if(busy()){ again = setTimeout(reload, 2000); return; } $("board").contentWindow.location.reload(); }
 const sendWaiting = async () => { if(engine && await engine.sync()) reload(); };
 addEventListener("online", sendWaiting); addEventListener("offline", () => engine && netState({offline:true, waiting:engine.state.queue.length, held:engine.state.held}));
 /* A new board page is looked for each time the app comes back to the front, without holding anything up. It is swapped in only when nothing would be lost:
    no box open, nothing typed, no change waiting to go. Until then it waits for the next look */
 let stale = false, looking = false;
 function swapIn(){ if(!stale || !engine || engine.state.queue.length || engine.state.held.length || document.querySelector("dialog[open]")) return;
-  const d = $("board").contentDocument; if(!d || d.querySelector("dialog[open]") || [...d.querySelectorAll("textarea, input:not([type=checkbox]):not([type=radio]):not([type=date])")].some(x=>x===d.activeElement || (x.value && x.value!==x.defaultValue))) return;
+  if(busy()) return;
   stale = false; $("board").contentWindow.location.reload(); }
 async function newPage(){ if(!engine || looking || !$("board").hasAttribute("src") || $("board").getAttribute("src")!=="board.html") return; looking = true;
   try{ if(await fetchPage()==="new") stale = true; }catch(e){} looking = false; swapIn(); }
