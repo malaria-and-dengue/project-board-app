@@ -172,6 +172,11 @@ $("change").onclick = async () => {
 /* The board has its own Notifications button. It says hello from inside the frame, and the bar up here goes away.
    An older board, or one that didn't load, says nothing: then the bar stays (or comes back), so the settings are never out of reach */
 let board = null, boardAt = "", wait = 0;
+/* where a tapped notification leads. Kept until the board has said hello */
+let wanted = (/^#go=(l-[\w-]+)$/.exec(location.hash)||[])[1]||"";
+if(wanted) history.replaceState(null, "", location.pathname+location.search);
+const lead = () => { if(wanted && board){ board.postMessage({pb:"go", to:wanted}, boardAt); wanted = ""; } };
+if("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if(e.data && /^l-[\w-]+$/.test(e.data.go)){ wanted = e.data.go; lead(); } });
 const bar = on => { document.querySelector("header").hidden = !on; $("app").classList.toggle("bare", !on); };
 function awaitBoard(){ board = null; clearTimeout(wait); const had = localStorage.getItem("bellInBoard")==="1"; bar(!had); if(had) wait = setTimeout(()=>bar(true), 15000); }
 addEventListener("message", e => {
@@ -179,7 +184,7 @@ addEventListener("message", e => {
   const frame = $("board").contentWindow; let w = e.source; for(let i=0; i<5 && w && w!==frame && w!==w.parent; i++) w = w.parent;
   if(!frame || w!==frame) return;
   const d = e.data || {};
-  if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); board.postMessage({pb:"app"}, boardAt); }
+  if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); board.postMessage({pb:"app"}, boardAt); lead(); }
   else if(d.pb==="bell") openPanel();
   else if(d.pb==="color") paint(d.color);
   else if(d.pb==="mutes" || d.pb==="mute") muting(d);
