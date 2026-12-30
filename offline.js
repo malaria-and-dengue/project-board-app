@@ -122,7 +122,11 @@ function engine(send, db, onState, patience = 6000){
   let chain = Promise.resolve(), writes = 0, refreshed = 0, sent = 0;
   const ready = db.get("state").then(v => { if(v) Object.assign(st, v, {offline:false}); });
   const save = () => db.set("state", st);
-  const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent});
+  const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent, refused:st.queue.length ? st.refused||"" : ""});
+  /* Google wouldn't save it (a full account): the change stays in line, and is tried again every few minutes, not all the time */
+  const AGAIN = 5*60000;
+  let tried = 0;
+  const refused = a => !!(a.error && a.error.code==="refused");
   const lock = f => (chain = chain.then(f, f));
   const post = async (fn, args) => { try{ const a = await send({do:"call", fn, args}); if(a.error) return {error:{code:"tool_error", message:a.error}}; st.offline = false; return JSON.parse(a.answer); }catch(e){ st.offline = true; throw e; } };
   const soon = (p, canSkip) => canSkip ? Promise.race([p, new Promise(ok => setTimeout(() => ok(null), patience))]) : p;
@@ -144,17 +148,18 @@ function engine(send, db, onState, patience = 6000){
       if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); await save(); continue; }
       if(r.requests.length){ let a; try{ a = await post("write", [r.requests]); }catch(e){ return; }
         /* the script said no. "moved" may only mean the row shifted as it was read: try twice more, then ask */
+        if(refused(a)){ st.refused = a.error.text; tried = Date.now(); await save(); return; }
         if(a.error){ b.tries = (b.tries||0)+1; if(b.tries<3){ await save(); continue; } st.held.push({...b, clashes:[{label:b.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue.shift(); await save(); continue; } }
-      st.queue.shift(); sent++; st.grid = Object.assign(now, r.grid); await save();
+      st.refused = ""; st.queue.shift(); sent++; st.grid = Object.assign(now, r.grid); await save();
     }
     /* show the Sheet with what is still to come */
     await refresh(true);
   }
-  const sync = () => lock(async () => { await ready; const had = sent; if(st.queue.length) await drain(); tell(); return sent-had; });
+  const sync = now => lock(async () => { await ready; const had = sent; if(st.queue.length && (now || !st.refused || Date.now()-tried>=AGAIN)) await drain(); tell(); return sent-had; });
   async function read(ranges){
     const rs = ranges.map(range), have = () => rs.every(r => r && st.grid[r.tab]), kept = () => ({ok:rs.map(r => r ? slice(st.grid, r) : [])});
     /* with a change waiting, send it first. Known to be offline: don't keep the screen waiting for that */
-    if(st.queue.length){ const going = sync(); if(!st.offline) await soon(going, have()); }
+    if(st.queue.length){ const going = sync(); if(!st.offline && !st.refused) await soon(going, have()); }
     if(!st.queue.length){
       const at = writes, asked = post("read", [ranges]).then(async a => { if(a.ok && at===writes){ rs.forEach((r,i) => r && patch(st.grid, r, a.ok[i])); await save(); setTimeout(() => refresh(), 50); } tell(); return a; });
       asked.catch(() => {});
@@ -170,12 +175,15 @@ function engine(send, db, onState, patience = 6000){
       writes++;
       const grid = JSON.parse(JSON.stringify(st.grid)), ops = record(grid, st.gids, requests);
       if(!st.queue.length){
-        try{ const a = await post("write", [requests]); if(a.ok){ if(ops) st.grid = grid; else refreshed = 0; await save(); } tell(); return a; }catch(e){}
+        try{ const a = await post("write", [requests]);
+          if(refused(a) && ops){ st.refused = a.error.text; tried = Date.now(); }   /* kept below, to be sent later */
+          else{ if(a.ok){ st.refused = ""; if(ops) st.grid = grid; else refreshed = 0; await save(); } tell(); return a; }
+        }catch(e){}
       }
       if(!ops){ tell(); return {error:{code:"offline"}}; }
       split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); st.grid = grid; await save(); tell();
       return {ok:true};
-    }).then(a => { if(st.queue.length && !st.offline) sync(); return a; });
+    }).then(a => { if(st.queue.length && !st.offline && !st.refused) sync(); return a; });
   }
   async function api(fn, args){
     await ready; const rest = args.slice(1);   /* the page's first argument is its key; send() adds its own */
@@ -190,11 +198,13 @@ function engine(send, db, onState, patience = 6000){
   return {
     ready, state:st,
     api:(fn, args) => api(fn, args).then(a => JSON.stringify(a)),
-    sync:() => flushStored().catch(() => {}).then(sync),
+    sync:now => flushStored().catch(() => {}).then(() => sync(now===true)),
+    /* the person gave up on the change that is next in line */
+    drop:() => lock(async () => { st.queue.shift(); st.refused = ""; await save(); await refresh(true); sent++; tell(); }),
     tables:t => { Object.assign(st.gids, t); return save(); },
     fill:() => ready.then(() => refresh(true)),
     /* the person chose: mine is written over theirs, or dropped */
-    choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; if(mine){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:true}); await save(); await drain(); } else { await save(); await refresh(true); } sent++; tell(); })
+    choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; st.refused = ""; if(mine){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:true}); await save(); await drain(); } else { await save(); await refresh(true); } sent++; tell(); })
   };
 }
 const api = {engine, record, replay, split, patch, slice, range, GIDS};

@@ -75,7 +75,10 @@ let engine = null, seen = 0;
 function netState(x){
   const box = $("net"), n = x.waiting, held = x.held.length;
   box.textContent = held ? held+(held===1 ? " change needs" : " changes need")+" your choice" : n ? (x.offline ? "Offline. " : "")+n+(n===1 ? " change" : " changes")+" waiting to send" : x.offline ? "Offline. You can still make changes." : "";
+  /* Google wouldn't save: say so, and that the change is kept */
+  if(x.refused && !held) box.textContent = n+(n===1 ? " change" : " changes")+" not saved yet. "+x.refused.replace(/^Not saved\. /,"")+" Kept on this phone, and sent when the board can save.";
   box.hidden = !box.textContent;
+  if(x.refused && !held) for(const [t, act] of [["Try now", async () => { if(await engine.sync(true)) reload(); }], ["Drop it", async () => { const o = engine.state.queue[0]; if(!o || !confirm("Drop this change? It was never saved: "+o.ops[0].label)) return; await engine.drop(); reload(); }]]){ const b = document.createElement("button"); b.textContent = t; b.onclick = act; box.append(b); }
   if(held){ const b = document.createElement("button"); b.textContent = "Choose"; b.onclick = showClashes; box.append(b); }
 }
 const plain = v => v==="" ? "(empty)" : v;
@@ -124,7 +127,7 @@ async function openBoard(worker){
   if(!navigator.serviceWorker.controller) await new Promise(ok => { navigator.serviceWorker.addEventListener("controllerchange", ok, {once:true}); setTimeout(ok, 3000); });
   if(!navigator.serviceWorker.controller) return direct();
   engine = Offline.engine(send, db, netState); await engine.ready;
-  if(await (await caches.open("board")).match("page")){ fromPhone(); netState({offline:!navigator.onLine, waiting:engine.state.queue.length, held:engine.state.held});
+  if(await (await caches.open("board")).match("page")){ fromPhone(); netState({offline:!navigator.onLine, waiting:engine.state.queue.length, held:engine.state.held, refused:engine.state.queue.length ? engine.state.refused : ""});
     sendWaiting().then(newPage); return; }
   let got = false; try{ got = await fetchPage(); }catch(e){}
   if(!got) return direct();
