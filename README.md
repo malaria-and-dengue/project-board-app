@@ -1,4 +1,4 @@
-# project-board-app
+# project-board-app (Majenda)
 
 The installable shell for the board: it shows the board in a frame and handles notifications.
 Served by GitHub Pages from `main`. No build step: edit and push. It holds no links, keys or board data.

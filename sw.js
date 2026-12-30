@@ -1,5 +1,5 @@
 /* Keeps the app and the board page on the phone, so both open with no connection. And shows the notification: the push is empty, so ask the board's script what happened */
-const SHELL = ["./", "index.html", "offline.js", "shim.js", "manifest.json", "icon-192.png", "icon-512.png", "badge.png"];
+const SHELL = ["./", "index.html", "offline.js", "shim.js", "manifest.json", "home-192.png", "home-512.png", "badge.png"];
 self.addEventListener("install", e => e.waitUntil(caches.open("shell").then(c => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting())));
 self.addEventListener("fetch", e => {
   const r = e.request, u = new URL(r.url); if(r.method!=="GET") return;
@@ -13,12 +13,12 @@ self.addEventListener("fetch", e => {
 });
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("push", e => e.waitUntil((async () => {
-  let m = {title:"Project Board", body:"Something changed on the board."};
+  let m = {title:"Majenda", body:"Something changed on the board."};
   try{
     const saved = await (await caches.open("board")).match("link"), link = saved && await saved.text();
     if(link){ const got = await (await fetch(link+"&push=last", {cache:"no-store"})).json(); if(got && got.title) m = got; }
   }catch(x){}
-  await self.registration.showNotification(m.title, {body:m.body, icon:"icon-192.png", badge:"badge.png", tag:"board-"+(m.at||0), data:"./"});
+  await self.registration.showNotification(m.title, {body:m.body, icon:"home-192.png", badge:"badge.png", tag:"board-"+(m.at||0), data:"./"});
 })()));
 self.addEventListener("notificationclick", e => { e.notification.close(); e.waitUntil((async () => {
   const open = await self.clients.matchAll({type:"window"}); return open.length ? open[0].focus() : self.clients.openWindow("./");

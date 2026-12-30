@@ -1,2 +1,2 @@
-{"name":"Project Board","short_name":"Board","start_url":"./","scope":"./","display":"standalone","background_color":"#fbf9fa","theme_color":"#fbf9fa",
- "icons":[{"src":"icon-192.png","sizes":"192x192","type":"image/png","purpose":"any maskable"},{"src":"icon-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"}]}
+{"name":"Majenda","short_name":"Majenda","start_url":"./","scope":"./","display":"standalone","background_color":"#fbf9fa","theme_color":"#fbf9fa",
+ "icons":[{"src":"home-192.png","sizes":"192x192","type":"image/png","purpose":"any maskable"},{"src":"home-512.png","sizes":"512x512","type":"image/png","purpose":"any maskable"}]}
