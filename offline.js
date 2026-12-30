@@ -4,9 +4,9 @@
    send(body) posts to the board's script and resolves with its answer; it rejects only when the script can't be reached. db = {get(k), set(k,v)} */
 (function(root){
 "use strict";
-const GIDS = {Projects:1236865018, Steps:1605035102, Items:321460772, "Step history":1912075088, "Work calendar":1690918207, "Time off":103165555, Baselines:1203500066, Lists:900001, "List items":900002};
+const GIDS = {Projects:1236865018, Steps:1605035102, Items:321460772, "Step history":1912075088, "Work calendar":1690918207, "Time off":103165555, Baselines:1203500066, Lists:900001, "List items":900002, "Baby log":900008};
 /* the columns that say which row is which. A tab that isn't named here: the whole row */
-const KEYCOLS = {Projects:[0], Steps:[0,2], Items:[0,2], "Work calendar":[0,9], Lists:[0], "List items":[0,2]};
+const KEYCOLS = {Projects:[0], Steps:[0,2], Items:[0,2], "Work calendar":[0,9], Lists:[0], "List items":[0,2], "Baby log":[0]};
 const s = v => String(v===undefined||v===null ? "" : v).replace(/\r\n?/g,"\n").trim();
 const same = (a,b) => s(a)===s(b) || (s(a)!=="" && s(b)!=="" && !isNaN(Number(a)) && Number(a)===Number(b));
 const sameRow = (a,b) => { for(let i=0; i<Math.max(a.length,b.length); i++) if(!same(a[i],b[i])) return false; return true; };
@@ -103,6 +103,8 @@ function replay(grid, gids, ops, rest, force){
         if(!force && !same(cur,o.base[j])){
           /* both of us finished it, on different days: theirs stands */
           if(o.t!=="Lists" && c===4 && /^(done|dropped)/i.test(s(cur)) && s(cur).split(" ")[0]===s(v).split(" ")[0]) return;
+          /* both phones stopped the same feed or sleep: the first stop stands */
+          if(o.t==="Baby log" && c===3 && s(cur) && s(v)) return;
           if((o.t==="Steps"||o.t==="List items") && c===22 && s(cur) && s(v)) return;
           bad.push({col:c, name:s((rows[0]||[])[c])||"Column "+(c+1), mine:s(v), theirs:s(cur)}); return; }
         write.push(j); });
@@ -120,7 +122,7 @@ function replay(grid, gids, ops, rest, force){
 function engine(send, db, onState, patience = 6000){
   const st = {queue:[], held:[], grid:{}, gids:{...GIDS}, stored:{}, offline:false, seq:0};
   let chain = Promise.resolve(), writes = 0, refreshed = 0, sent = 0;
-  const ready = db.get("state").then(v => { if(v) Object.assign(st, v, {offline:false}); });
+  const ready = db.get("state").then(v => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}}); });   /* a tab added since this phone last saved */
   const save = () => db.set("state", st);
   const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent, refused:st.queue.length ? st.refused||"" : ""});
   /* Google wouldn't save it (a full account): the change stays in line, and is tried again every few minutes, not all the time */
