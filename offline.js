@@ -202,10 +202,11 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
     await refresh(true);
   }
   const sync = now => lock(async () => { const had = sent; if(st.queue.length && (now || !st.refused || Date.now()-tried>=AGAIN)) await drain(); if(!st.queue.length) await flushRefiles(); tell(); return sent-had; });
-  async function read(ranges){
+  /* quick: something was tapped on the phone's widget. The kept rows are shown at once, and the page reads again right after */
+  async function read(ranges, quick){
     const seenNew = () => { if(!st.queue.length && ranges.some(r => /^'?Steps'?!/.test(r))) renumbered.clear(); };   /* the page is about to see the rows as they are */
     const rs = ranges.map(range), have = () => rs.every(r => r && st.grid[r.tab]), kept = () => ({ok:rs.map(r => r ? slice(st.grid, r) : [])});
-    await line();
+    await line(); if(quick && ["Projects","Steps","Lists","List items"].every(t => st.grid[t])) return kept();
     /* with a change waiting, send it first. Known to be offline: don't keep the screen waiting for that */
     if(st.queue.length){ const going = sync(); if(!st.offline && !st.refused) await soon(going, have()); }
     if(!st.queue.length){
@@ -235,9 +236,9 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
       return {ok:true};
     }).then(a => { if(st.queue.length && !st.offline && !st.refused) sync(); return a; });
   }
-  async function api(fn, args){
+  async function api(fn, args, quick){
     await ready; const rest = args.slice(1);   /* the page's first argument is its key; send() adds its own */
-    if(fn==="read") return read(rest[0]);
+    if(fn==="read") return read(rest[0], quick);
     if(fn==="write") return write(rest[0]);
     if(fn==="store"){ const [p, v] = rest[0], col = p.split("/")[0], l = st.stored[col] = (st.stored[col]||[]).filter(x => x.id!==p.slice(col.length+1)); l.push({id:p.slice(col.length+1), v}); 
       try{ return await post(fn, rest); }catch(e){ (st.later = st.later||{})[p] = v; await save(); tell(); return {ok:true}; } }
@@ -251,7 +252,7 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
   async function flushStored(){ for(const [p,v] of Object.entries(st.later||{})){ await post("store", [[p,v]]); delete st.later[p]; } }
   return {
     ready, state:st,
-    api:(fn, args) => api(fn, args).then(a => JSON.stringify(a)),
+    api:(fn, args, quick) => api(fn, args, quick).then(a => JSON.stringify(a)),
     sync:now => flushStored().catch(() => {}).then(() => sync(now===true)),
     /* the person gave up on the change that is next in line */
     drop:() => lock(async () => { st.queue.shift(); st.refused = ""; await saveAll(); await refresh(true); sent++; tell(); }),

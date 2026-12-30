@@ -14,6 +14,7 @@ header,#panel{-webkit-user-select:none;user-select:none;-webkit-touch-callout:no
 header{display:flex;justify-content:flex-end;background:var(--wine);padding:env(safe-area-inset-top) 4px 0}
 header button{min-height:48px;background:none;border:0;color:#fff;font:600 15px system-ui,sans-serif;padding:0 14px}
 iframe{flex:1;border:0;width:100%}
+#cover{position:fixed;inset:0;display:grid;place-items:center;background:var(--bg);font-size:18px}
 main,dialog{max-width:520px;margin:0 auto;padding:24px 16px}
 dialog{width:100%;border:0;border-radius:20px;background:var(--bg);color:var(--ink)}
 h1,h2{margin:0 0 12px;font-size:20px}
@@ -34,6 +35,7 @@ label.row input{width:24px;height:24px;accent-color:var(--wine)}
   <header><button id="bell" aria-haspopup="dialog">🔔 Notifications</button></header>
   <p id="net" role="status" hidden></p>
   <iframe id="board" title="Board" allow="clipboard-write"></iframe>
+  <p id="cover" role="status" hidden style="margin:0">Opening…</p>
 </div>
 <dialog id="panel" aria-labelledby="ph">
   <h2 id="ph">Notifications</h2>
@@ -96,7 +98,9 @@ function showClashes(){
   if(!$("clashes").open) $("clashes").showModal();
 }
 $("later").onclick = () => $("clashes").close();
-window.boardHost = (fn, args) => engine.api(fn, args);
+/* quick: the board opens from the kept rows, for a tap on the widget. The board switches it off, then reads again */
+window.quick = false;
+window.boardHost = (fn, args) => engine.api(fn, args, window.quick);
 /* after waiting changes went out, show the board as it now is, unless the person is in the middle of something */
 /* is anything on the page that a reload would lose: a box open, words typed, a tick or picture not sent yet? */
 function busy(){ const w = $("board").contentWindow, d = $("board").contentDocument; if(!d) return true; const a = d.activeElement;
@@ -181,7 +185,11 @@ let board = null, boardAt = "", wait = 0;
    The widget opens "?v=2#go=...", the address this page gives itself, so an app that is already open only gets the new "#go=" and opens it at once */
 let wanted = "";
 const asked = () => { const m = /^#go=(l-[\w-]+)$/.exec(location.hash); if(m) wanted = m[1]; if(m || location.search!=="?v=2") history.replaceState(null, "", location.pathname+"?v=2"); };
-asked(); addEventListener("hashchange", () => { asked(); lead(); });
+asked();
+/* until the board shows what was tapped, its first screen would only look as if the tap had not worked */
+const cover = on => { $("cover").hidden = !on; };
+if(wanted && link){ window.quick = true; cover(true); setTimeout(() => { cover(false); window.quick = false; }, 6000); }
+addEventListener("hashchange", () => { asked(); lead(); });
 const lead = () => { if(wanted && board){ board.postMessage({pb:"go", to:wanted}, boardAt); wanted = ""; } };
 if("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if(e.data && /^l-[\w-]+$/.test(e.data.go)){ wanted = e.data.go; lead(); } });
 const bar = on => { document.querySelector("header").hidden = !on; $("app").classList.toggle("bare", !on); };
@@ -191,7 +199,8 @@ addEventListener("message", e => {
   const frame = $("board").contentWindow; let w = e.source; for(let i=0; i<5 && w && w!==frame && w!==w.parent; i++) w = w.parent;
   if(!frame || w!==frame) return;
   const d = e.data || {};
-  if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); board.postMessage({pb:"app"}, boardAt); lead(); }
+  if(d.pb==="hi"){ board = e.source; boardAt = e.origin; clearTimeout(wait); localStorage.setItem("bellInBoard","1"); bar(false); if(!d.tells) cover(false); board.postMessage({pb:"app"}, boardAt); lead(); }
+  else if(d.pb==="there") cover(false);
   else if(d.pb==="bell") openPanel();
   else if(d.pb==="color") paint(d.color);
   else if(d.pb==="mutes" || d.pb==="mute") muting(d);
