@@ -18,8 +18,10 @@ self.addEventListener("push", e => e.waitUntil((async () => {
     const saved = await (await caches.open("board")).match("link"), link = saved && await saved.text();
     if(link){ const got = await (await fetch(link+"&push=last", {cache:"no-store"})).json(); if(got && got.title) m = got; }
   }catch(x){}
-  await self.registration.showNotification(m.title, {body:m.body, icon:"home-192.png", badge:"badge.png", tag:"board-"+(m.at||0), data:"./"});
+  await self.registration.showNotification(m.title, {body:m.body, icon:"home-192.png", badge:"badge.png", tag:"board-"+(m.at||0), data:/^l-[\w-]+$/.test(m.go) ? m.go : ""});
 })()));
 self.addEventListener("notificationclick", e => { e.notification.close(); e.waitUntil((async () => {
-  const open = await self.clients.matchAll({type:"window"}); return open.length ? open[0].focus() : self.clients.openWindow("./");
+  const go = e.notification.data, open = await self.clients.matchAll({type:"window"});
+  if(!open.length) return self.clients.openWindow(go ? "./#go="+go : "./");
+  if(go) open[0].postMessage({go}); return open[0].focus();
 })()); });
