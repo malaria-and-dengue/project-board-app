@@ -150,20 +150,29 @@ function replay(grid, gids, ops, rest, force, renamed){
 }
 
 /* ---------- The part the page talks to ---------- */
-function engine(send, db, onState, patience = 6000){
+function engine(send, db, onState, patience = 6000, locks = root && root.navigator && root.navigator.locks){
   const st = {queue:[], held:[], grid:{}, gids:{...GIDS}, stored:{}, offline:false, seq:0};
   let chain = Promise.resolve(), writes = 0, refreshed = 0, sent = 0;
   const renumbered = new Set();   /* tasks that took a new number while being sent, until the page has read them again */
-  const ready = db.get("state").then(async v => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}});
+  /* Two windows of the app share what is kept. The line of waiting changes has a record of its own, written only by the window that holds the lock,
+     and read again each time it takes it: neither window writes over the other's changes, or sends them a second time */
+  const across = f => locks ? locks.request("majenda-queue", f) : f();
+  const LINE = ["queue", "held", "seq", "refused"];
+  const save = () => { const rest = {...st}; LINE.forEach(k => delete rest[k]); return db.set("state", rest); };
+  const saveLine = () => db.set("queue", Object.fromEntries(LINE.map(k => [k, st[k]])));
+  const saveAll = async () => { await saveLine(); await save(); };
+  const line = async () => { const q = await db.get("queue"); if(q) Object.assign(st, q); };
+  const fresh = async () => { await line(); if(st.queue.length){ const v = await db.get("state"); if(v && v.grid) st.grid = v.grid; } };
+  const ready = db.get("state").then(v => across(async () => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}});   /* a tab added since this phone last saved */
+    const q = await db.get("queue"); if(q) Object.assign(st, q); else await saveLine();
     /* the app was closed while a change was on its way: whether it arrived isn't known, so it waits like any other. One that did arrive is not repeated */
-    const left = await db.get("sending"); if(left){ split(left).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); await db.set("state", st); await db.set("sending", null); } });   /* a tab added since this phone last saved */
-  const save = () => db.set("state", st);
+    const left = await db.get("sending"); if(left){ split(left).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); await saveAll(); await db.set("sending", null); } }));
   const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent, refused:st.queue.length ? st.refused||"" : ""});
   /* Google wouldn't save it (a full account): the change stays in line, and is tried again every few minutes, not all the time */
   const AGAIN = 5*60000;
   let tried = 0;
   const refused = a => !!(a.error && a.error.code==="refused");
-  const lock = f => (chain = chain.then(f, f));
+  const lock = f => { const go = () => across(async () => { await ready; await fresh(); return f(); }); return chain = chain.then(go, go); };
   const post = async (fn, args) => { try{ const a = await send({do:"call", fn, args}); if(a.error) return {error:{code:"tool_error", message:a.error}}; st.offline = false; return JSON.parse(a.answer); }catch(e){ st.offline = true; throw e; } };
   const soon = (p, canSkip) => canSkip ? Promise.race([p, new Promise(ok => setTimeout(() => ok(null), patience))]) : p;
   const tabNames = () => Object.keys(st.gids).filter(n => !/^jenea private/i.test(n));
@@ -181,21 +190,22 @@ function engine(send, db, onState, patience = 6000){
       const b = st.queue[0]; let now;
       try{ now = await readAll(); }catch(e){ return; }
       const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
-      if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); await save(); continue; }
-      if(r.requests.length){ let a; await save();   /* with any new number, in case the app closes before the answer */
+      if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); await saveAll(); continue; }
+      if(r.requests.length){ let a; await saveAll();   /* with any new number, in case the app closes before the answer */
         try{ a = await post("write", [r.requests]); }catch(e){ return; }
         /* the script said no. "moved" may only mean the row shifted as it was read: try twice more, then ask */
-        if(refused(a)){ st.refused = a.error.text; tried = Date.now(); await save(); return; }
-        if(a.error){ b.tries = (b.tries||0)+1; if(b.tries<3){ await save(); continue; } st.held.push({...b, clashes:[{label:b.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue.shift(); await save(); continue; } }
-      st.refused = ""; st.queue.shift(); sent++; st.grid = Object.assign(now, r.grid); await save();
+        if(refused(a)){ st.refused = a.error.text; tried = Date.now(); await saveAll(); return; }
+        if(a.error){ b.tries = (b.tries||0)+1; if(b.tries<3){ await saveAll(); continue; } st.held.push({...b, clashes:[{label:b.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue.shift(); await saveAll(); continue; } }
+      st.refused = ""; st.queue.shift(); sent++; st.grid = Object.assign(now, r.grid); await saveAll();
     }
     /* show the Sheet with what is still to come */
     await refresh(true);
   }
-  const sync = now => lock(async () => { await ready; const had = sent; if(st.queue.length && (now || !st.refused || Date.now()-tried>=AGAIN)) await drain(); tell(); return sent-had; });
+  const sync = now => lock(async () => { const had = sent; if(st.queue.length && (now || !st.refused || Date.now()-tried>=AGAIN)) await drain(); if(!st.queue.length) await flushRefiles(); tell(); return sent-had; });
   async function read(ranges){
     const seenNew = () => { if(!st.queue.length && ranges.some(r => /^'?Steps'?!/.test(r))) renumbered.clear(); };   /* the page is about to see the rows as they are */
     const rs = ranges.map(range), have = () => rs.every(r => r && st.grid[r.tab]), kept = () => ({ok:rs.map(r => r ? slice(st.grid, r) : [])});
+    await line();
     /* with a change waiting, send it first. Known to be offline: don't keep the screen waiting for that */
     if(st.queue.length){ const going = sync(); if(!st.offline && !st.refused) await soon(going, have()); }
     if(!st.queue.length){
@@ -217,11 +227,11 @@ function engine(send, db, onState, patience = 6000){
         if(ops) await db.set("sending", ops);
         try{ const a = await post("write", [requests]);
           if(refused(a) && ops){ st.refused = a.error.text; tried = Date.now(); }   /* kept below, to be sent later */
-          else{ if(a.ok){ st.refused = ""; if(ops) st.grid = grid; else refreshed = 0; await save(); } if(ops) await db.set("sending", null); tell(); return a; }
+          else{ if(a.ok){ st.refused = ""; if(ops) st.grid = grid; else refreshed = 0; await saveAll(); } if(ops) await db.set("sending", null); tell(); return a; }
         }catch(e){}
       }
       if(!ops){ tell(); return {error:{code:"offline"}}; }
-      split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); st.grid = grid; await save(); await db.set("sending", null); tell();
+      split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); st.grid = grid; await saveAll(); await db.set("sending", null); tell();
       return {ok:true};
     }).then(a => { if(st.queue.length && !st.offline && !st.refused) sync(); return a; });
   }
@@ -232,21 +242,25 @@ function engine(send, db, onState, patience = 6000){
     if(fn==="store"){ const [p, v] = rest[0], col = p.split("/")[0], l = st.stored[col] = (st.stored[col]||[]).filter(x => x.id!==p.slice(col.length+1)); l.push({id:p.slice(col.length+1), v}); 
       try{ return await post(fn, rest); }catch(e){ (st.later = st.later||{})[p] = v; await save(); tell(); return {ok:true}; } }
     if(fn==="stored"){ try{ await flushStored(); const a = await post(fn, rest); if(a.ok){ st.stored[rest[0]] = a.ok; await save(); } return a; }catch(e){ return {ok:st.stored[rest[0]]||[]}; } }
+    /* a photo moving with its line waits for the connection, as the move itself does */
+    if(fn==="refile"){ (st.refiles = st.refiles||[]).push(rest); await save(); await sync(); return {ok:true}; }
     try{ return await post(fn, rest); }catch(e){ tell(); return {error:{code:"offline"}}; }
   }
+  /* after the changes themselves, so the place a file moves to is there */
+  async function flushRefiles(){ while((st.refiles||[]).length){ try{ await post("refile", st.refiles[0]); }catch(e){ return; } st.refiles.shift(); await save(); } }
   async function flushStored(){ for(const [p,v] of Object.entries(st.later||{})){ await post("store", [[p,v]]); delete st.later[p]; } }
   return {
     ready, state:st,
     api:(fn, args) => api(fn, args).then(a => JSON.stringify(a)),
     sync:now => flushStored().catch(() => {}).then(() => sync(now===true)),
     /* the person gave up on the change that is next in line */
-    drop:() => lock(async () => { st.queue.shift(); st.refused = ""; await save(); await refresh(true); sent++; tell(); }),
+    drop:() => lock(async () => { st.queue.shift(); st.refused = ""; await saveAll(); await refresh(true); sent++; tell(); }),
     tables:t => { Object.assign(st.gids, t); return save(); },
     fill:() => ready.then(() => refresh(true)),
     /* the person chose: mine is written over theirs, or dropped */
     choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; st.refused = "";
       /* keeping the board's version drops only what clashed: the rest of what was done still goes. A change the board refused is dropped whole */
-      if(mine || !b.clashes.some(c => c.refused)){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:mine ? true : "theirs"}); await save(); await drain(); } else { await save(); await refresh(true); } sent++; tell(); })
+      if(mine || !b.clashes.some(c => c.refused)){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:mine ? true : "theirs"}); await saveAll(); await drain(); } else { await saveAll(); await refresh(true); } sent++; tell(); })
   };
 }
 const api = {engine, record, replay, split, patch, slice, range, GIDS};
