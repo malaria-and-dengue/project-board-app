@@ -21,7 +21,8 @@ self.addEventListener("push", e => e.waitUntil((async () => {
   await self.registration.showNotification(m.title, {body:m.body, icon:"home-192.png", badge:"badge.png", tag:"board-"+(m.at||0), data:/^l-[\w-]+$/.test(m.go) ? m.go : ""});
 })()));
 self.addEventListener("notificationclick", e => { e.notification.close(); e.waitUntil((async () => {
-  const go = e.notification.data, open = await self.clients.matchAll({type:"window"});
-  if(!open.length) return self.clients.openWindow(go ? "./#go="+go : "./");
-  if(go) open[0].postMessage({go}); return open[0].focus();
+  /* The board is a frame inside the app, and counts as a window too. Only the app itself listens */
+  const go = e.notification.data, app = (await self.clients.matchAll({type:"window"})).find(c => c.frameType!=="nested");
+  if(!app) return self.clients.openWindow(go ? "./#go="+go : "./");
+  if(go) app.postMessage({go}); return app.focus();
 })()); });
