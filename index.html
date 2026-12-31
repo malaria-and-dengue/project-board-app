@@ -102,7 +102,7 @@ $("later").onclick = () => $("clashes").close();
 /* quick: the board opens from the kept rows, for a tap on the widget. The board switches it off, then reads again */
 window.quick = false;
 /* instant and saving are set by the board page: see INSTANT in app.html */
-window.instant = false; window.saving = false;
+window.instant = false; window.saving = false; window.keeps = Offline.KEEPS;
 window.boardHost = (fn, args) => engine.api(fn, args, window.quick, window.instant && {saving:window.saving});
 /* after waiting changes went out, show the board as it now is, unless the person is in the middle of something */
 /* is anything on the page that a reload would lose: a box open, words typed, a tick or picture not sent yet? */

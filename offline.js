@@ -33,6 +33,16 @@ function patch(grid, r, got){
 const slice = (grid, r) => (grid[r.tab]||[]).slice(r.r0-1, r.r1||undefined).map(row => { const v = (row||[]).slice(r.c0, r.c1); while(v.length && !s(v[v.length-1])) v.pop(); return v; });
 const setCells = (rows, i, col, vals) => { const row = rows[i] || (rows[i] = []); while(row.length<col) row.push(""); vals.forEach((v,j) => { row[col+j] = v; }); for(let k=0; k<i; k++) if(!rows[k]) rows[k] = []; };
 
+/* On Jenea's phone the private rows sit far below the shared ones (OFFSET in Code.gs). A new row goes at the end of its own part, so that every row keeps the number the script knows it by */
+const APART = 5000;
+function append(rows, t, row){
+  trimRows(rows);
+  const steps = t==="Steps" || t==="Step history", own = steps && /-9\d{3}$/.test(s(row[2]));
+  if(own) while(rows.length<=APART) rows.push([]);
+  if(own || !steps || rows.length<=APART+1) return rows.push(row);
+  let i = APART+1; while(i>1 && !(rows[i-1]||[]).some(x => s(x))) i--; rows[i] = row;
+}
+
 /* ---------- A change, written down so that it can be laid onto the Sheet later ---------- */
 function record(grid, gids, requests){
   const name = id => Object.keys(gids).find(n => gids[n]===id), ops = [];
@@ -40,15 +50,23 @@ function record(grid, gids, requests){
     if(q.updateCells){
       const u = q.updateCells, t = name(u.start.sheetId), rows = grid[t], i = u.start.rowIndex, col = u.start.columnIndex; if(!rows || !rows[i]) return null;
       for(const line of u.rows){ const before = rows[i].slice(), cells = line.values, vals = cells.map(text); setCells(rows, i, col, vals);
-        ops.push({kind:"set", t, k:keyOf(t,before), after:keyOf(t,rows[i]), col, base:vals.map((x,j) => s(before[col+j])), vals, cells, label:label(t, before, rows[i]), ...(t==="Steps" ? {status:s(before[4])} : {})}); }
+        ops.push({kind:"set", t, k:keyOf(t,before), after:keyOf(t,rows[i]), col, base:vals.map((x,j) => s(before[col+j])), vals, cells, label:label(t, before, rows[i]), ...(t==="Steps" ? {status:s(before[4]), title:s(before[3]), at:i, priv:s(before[17]), ...(col===0 ? {name:s(before[1])} : {})} : {})}); }
     }else if(q.appendCells){
       const t = name(q.appendCells.sheetId); if(!t || !grid[t]) return null;
-      for(const line of q.appendCells.rows){ const row = line.values.map(text); trimRows(grid[t]); grid[t].push(row.slice()); ops.push({kind:"add", t, row, cells:line.values, label:label(t, row, row)}); }
+      for(const line of q.appendCells.rows){ const row = line.values.map(text); append(grid[t], t, row.slice()); ops.push({kind:"add", t, row, cells:line.values, label:label(t, row, row)}); }
     }else if(q.deleteDimension){
       const d = q.deleteDimension.range, t = name(d.sheetId), rows = grid[t]; if(!rows || !rows[d.startIndex]) return null;
       const gone = rows.splice(d.startIndex, 1)[0]; ops.push({kind:"del", t, k:keyOf(t,gone), row:gone, label:label(t, gone, gone)});
     }else return null;
   }
+  return together(ops);
+}
+/* A task that changes both its project and its number does it in one step. Halfway, two tasks could have one name, and what follows could land on the other */
+function together(ops){
+  for(let a=0; a<ops.length; a++){ const p = ops[a]; if(p.t!=="Steps" || p.kind!=="set" || p.col!==0 || p.vals.length!==1) continue;
+    const b = ops.findIndex((x,i) => i>a && x.t==="Steps" && x.kind==="set" && x.at===p.at && x.col===2), n = ops[b]; if(!n) continue;
+    ops[a] = {...p, after:n.after, base:[p.base[0], p.name, n.base[0]], vals:[p.vals[0], p.name, n.vals[0]], cells:[p.cells[0], cellOf(p.name), n.cells[0]]};
+    if(n.vals.length>1) ops[b] = {...n, k:n.after, col:3, base:n.base.slice(1), vals:n.vals.slice(1), cells:n.cells.slice(1)}; else ops.splice(b,1); }
   return ops;
 }
 /* does a change name a row (was) that is no longer at that place in the kept copy? The script checks the same when the change goes straight to it,
@@ -67,8 +85,11 @@ function split(ops){
 }
 
 /* ---------- Two new rows with one number ---------- */
-function renumber(rows, t, row){
-  const at = t==="Projects"||t==="Lists" ? 0 : 2, old = s(row[at]), taken = new Set(rows.map(r => s(r[at]) && (at ? s(r[0])+" " : "")+s(r[at]))), pre = at ? s(row[0])+" " : "";
+function renumber(rows, t, row, waiting = []){
+  const at = t==="Projects"||t==="Lists" ? 0 : 2, old = s(row[at]);
+  /* numbers that waiting changes already use: two quick adds would otherwise trade theirs, and a tick follow the wrong one */
+  waiting.forEach(o => { if(o.t!==t) return; if(o.kind==="add") rows = rows.concat([o.row]); else [o.k, o.after].forEach(k => { const a = k && JSON.parse(k); if(a && a[0]!=="row") rows = rows.concat([at ? [a[0],"",a[1]] : [a[0]]]); }); });
+  const taken = new Set(rows.map(r => s(r[at]) && (at ? s(r[0])+" " : "")+s(r[at]))), pre = at ? s(row[0])+" " : "";
   const m = /^(P|[A-Z]+-)(\d+)$/.exec(old);
   if(m){ const hi = Number(m[2])>9000, used = rows.filter(r => !at || s(r[0])===s(row[0])).map(r => (new RegExp("^"+m[1]+"(\\d+)$").exec(s(r[at]))||[])[1]).filter(Boolean).map(Number).filter(n => hi===(n>9000));
     return m[1]+String(1+Math.max(hi?9000:0, ...used)).padStart(m[2].length,"0"); }
@@ -110,11 +131,11 @@ function replay(grid, gids, ops, rest, force, renamed){
       if(hits.length && KEYCOLS[o.t] && !k.startsWith('["row",')){
         if(o.t==="Lists" && same(rows[hits[0]][1], o.row[1])) continue;
         if(o.t==="Work calendar"){ if(!theirs) clashes.push({label:o.label, gone:true, fields:[]}); continue; }
-        const at = o.t==="Projects"||o.t==="Lists" ? 0 : 2, from = s(o.row[at]), ren = {t:o.t, pid:s(o.row[0]), from, to:renumber(rows, o.t, o.row), project:o.t==="Projects"};
+        const at = o.t==="Projects"||o.t==="Lists" ? 0 : 2, from = s(o.row[at]), ren = {t:o.t, pid:s(o.row[0]), from, to:renumber(rows, o.t, o.row, ops.concat(rest)), project:o.t==="Projects"};
         follow(ops, ren); follow(rest, ren); if(renamed && o.t==="Steps") renamed.add(ren.pid+" "+ren.from);
         /* a link to it may have been written before it: start over, with the new number everywhere */
         if(n) return replay(grid, gids, ops, rest, force, renamed); }
-      trimRows(rows); rows.push(o.row.slice()); requests.push({appendCells:{sheetId:gid, rows:[{values:o.cells}], fields:"userEnteredValue"}});
+      append(rows, o.t, o.row.slice()); requests.push({appendCells:{sheetId:gid, rows:[{values:o.cells}], fields:"userEnteredValue"}, ...(o.t==="Steps" ? {unused:true} : {})});
     }else if(o.kind==="del"){
       const hits = find(o.t,o.k); if(!hits.length) continue;
       const i = hits.find(i => sameRow(rows[i], o.row)) || (mine ? hits[0] : 0);
@@ -123,7 +144,14 @@ function replay(grid, gids, ops, rest, force, renamed){
       rows.splice(i,1); requests.push({deleteDimension:{range:{sheetId:gid, dimension:"ROWS", startIndex:i, endIndex:i+1}}, ...meant});
     }else{
       sets++;
-      const fits = i => o.vals.every((v,j) => same(rows[i][o.col+j], v)), hits = find(o.t,o.k);
+      const fits = i => o.vals.every((v,j) => same(rows[i][o.col+j], v));
+      /* a task is the one with this number AND this title: a number can pass to another task while a change waits */
+      const titled = o.title!==undefined && !(o.col<=3 && 3<o.col+o.vals.length);   /* a change to the title itself is compared cell for cell below */
+      const numbered = find(o.t,o.k); let hits = numbered.filter(x => !titled || s(rows[x][3])===o.title);
+      /* the number is there under another title: renamed by the other, or another task now. The person says which */
+      if(!hits.length && numbered.length && !find(o.t,o.after).some(fits)){
+        if(mine) hits = numbered;
+        else { if(!theirs) clashes.push({label:o.label, fields:[{col:3, name:"Step", mine:o.title, theirs:s(rows[numbered[0]][3])}]}); continue; } }
       if(!hits.length){ if(find(o.t,o.after).some(fits)){ moved++; continue; } if(!theirs) clashes.push({label:o.label, gone:true, fields:[]}); continue; }
       const i = hits.find(x => o.vals.every((v,j) => same(rows[x][o.col+j], o.base[j]) || same(rows[x][o.col+j], v))) || hits[0], write = [], bad = [];
       const closed = v => /^(done|dropped|moved)/i.test(s(v)), now4 = s(rows[i][4]), mineNow = o.col<=4 && 4<o.col+o.vals.length && same(now4, o.vals[4-o.col]);
@@ -133,13 +161,16 @@ function replay(grid, gids, ops, rest, force, renamed){
         const freeing = [8,9,11].some(c => c===o.col) && ops.some(x => x!==o && x.t==="Steps" && x.kind==="set" && x.k!==o.k && closes(x));
         if(freeing){ moved++; continue; }
         if(!theirs) clashes.push({label:o.label, fields:[{col:4, name:"Status", mine:s(o.status), theirs:now4}]}); else done.add(s(rows[i][0])+" "+s(rows[i][2])); continue; }
+      /* made private, or no longer, since this was tapped: it isn't handed over or moved without asking */
+      if(!mine && o.priv!==undefined && s(rows[i][17])!==o.priv && [0,2,16].some(c => c>=o.col && c<o.col+o.vals.length && !same(rows[i][c], o.vals[c-o.col]))){
+        if(!theirs) clashes.push({label:o.label, fields:[{col:17, name:"Private", mine:o.priv||"no", theirs:s(rows[i][17])||"no"}]}); continue; }
       /* a task moved to another project, where someone else's now has its number: it takes the next one, as a new task does */
       let extra = null;
       if(o.t==="Steps"){ const will = c => { const j = c-o.col; return j>=0 && j<o.vals.length ? s(o.vals[j]) : s(rows[i][c]); }, pid = will(0), id = will(2);
         if((pid!==s(rows[i][0]) || id!==s(rows[i][2])) && rows.some((r,x) => x && x!==i && s(r[0])===pid && s(r[2])===id)){
-          const ren = {t:o.t, pid, from:id, to:renumber(rows, o.t, [pid,"",id]), project:false};
+          const ren = {t:o.t, pid, from:id, to:renumber(rows, o.t, [pid,"",id], ops.concat(rest)), project:false};
           if(2>=o.col && 2<o.col+o.vals.length){ o.vals[2-o.col] = ren.to; o.cells[2-o.col] = cellOf(ren.to); } else extra = ren.to;
-          o.after = JSON.stringify([pid, ren.to]); follow(ops.slice(n+1), ren); follow(rest, ren); } }
+          o.after = JSON.stringify([pid, ren.to]); follow(ops.slice(n+1), ren); follow(rest, ren); if(renamed) renamed.add(pid+" "+id); } }
       o.vals.forEach((v,j) => { const cur = rows[i][o.col+j], c = o.col+j; if(same(cur,v)) return;
         if(!mine && !same(cur,o.base[j])){
           /* both of us finished it, on different days: theirs stands */
@@ -152,11 +183,11 @@ function replay(grid, gids, ops, rest, force, renamed){
       if(bad.length){ if(!theirs){ clashes.push({label:o.label, fields:bad}); continue; }
         if(o.t==="Steps" && bad.some(f => f.col===4)) done.add(s(rows[i][0])+" "+s(rows[i][2])); }   /* theirs stands; the rest of the change still goes */
       if(!write.length){ moved++; if(o.t==="Steps") done.add(s(rows[i][0])+" "+s(rows[i][2])); continue; }
-      const meant = was(o.t,i);
+      const meant = was(o.t,i), free = c => o.t==="Steps" && (c===0 || c===2) ? {unused:true} : {};
       /* neighbouring cells go as one piece, as the board sends them */
       for(let a=0; a<write.length;){ let b = a; while(b+1<write.length && write[b+1]===write[b]+1) b++; const c0 = o.col+write[a], part = o.cells.slice(write[a], write[b]+1); setCells(rows, i, c0, part.map(text));
-        requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:c0}, rows:[{values:part}], fields:"userEnteredValue"}, ...meant}); a = b+1; }
-      if(extra){ setCells(rows, i, 2, [extra]); requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:2}, rows:[{values:[cellOf(extra)]}], fields:"userEnteredValue"}, ...meant}); }
+        requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:c0}, rows:[{values:part}], fields:"userEnteredValue"}, ...meant, ...free(c0)}); a = b+1; }
+      if(extra){ setCells(rows, i, 2, [extra]); requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:2}, rows:[{values:[cellOf(extra)]}], fields:"userEnteredValue"}, ...meant, unused:true}); }
     }
   }
   return {requests:clashes.length ? [] : requests, clashes, grid:clashes.length ? null : copy};
@@ -212,7 +243,8 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
       let now; try{ now = await readAll(head.live ? [...new Set(head.ops.map(o => o.t))] : undefined); }catch(e){ await slow(); if(!st.offline){ tried = Date.now(); await edit(() => { st.refused = String(e.message||"The board can't be read."); }); } return; }
       /* replay may give a new task another number: worked out and kept in one go */
       const {b, r} = await edit(() => { const b = st.queue[0]; if(!b || b.id!==head.id) return {};
-        const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
+        const had = renumbered.size, r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
+        if(renumbered.size>had) waited = true;   /* the page still shows the old number */
         if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); }
         return {b, r}; });
       if(!b) continue;
@@ -259,7 +291,10 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
     seenNew(); return kept();
   }
   const stale = requests => moved(st.grid, st.gids, requests) || requests.some(q => q.was && (q.updateCells ? q.updateCells.start : q.deleteDimension.range).sheetId===st.gids.Steps && renumbered.has(s(q.was[0])+" "+s(q.was[1])));
-  const quickly = o => o.t==="Step history" ? o.kind==="add" : o.t==="Steps" && o.kind==="set" && ![0,2,16,17].some(c => c>=o.col && c<o.col+o.vals.length);
+  /* what can be shown as done before the Sheet has it. A new task: nothing private, no links, and no other task changed with it. A task that is there: not its project, number or privacy, and its owner only when it isn't private */
+  const quickly = ops => ops.every(o => o.t==="Step history" ? o.kind==="add" : o.t!=="Steps" ? false
+    : o.kind==="add" ? ops.filter(x => x.t==="Steps").length===1 && !s(o.row[11]) && !s(o.row[17])
+    : o.kind==="set" && ![0,2,17].concat(o.priv ? [16] : []).some(c => c>=o.col && c<o.col+o.vals.length));
   /* keep it on the phone, say done, then send. null: it can't be written down, so it goes the long way */
   async function keepFirst(requests){
     await ready;
@@ -267,7 +302,7 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
       await fresh();
       if(stale(requests)) return {error:{code:"moved"}};
       const grid = JSON.parse(JSON.stringify(st.grid)), ops = record(grid, st.gids, requests);
-      if(!ops || !ops.every(quickly)) return null;
+      if(!ops || !quickly(ops)) return null;
       writes++; split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), live:!st.offline && !st.refused, ops:part})); st.grid = grid; await saveAll();
       return {ok:true};
     });
@@ -303,6 +338,8 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
     if(fn==="refile"){ (st.refiles = st.refiles||[]).push(rest); await save(); await sync(); return {ok:true}; }
     /* anything else may be about a row that is still on its way (a file, a calendar event): that goes first */
     if(instant && fn!=="perf" && st.queue.length && !st.offline && !st.refused) await sync();
+    const about = JSON.stringify(rest);
+    if([...renumbered].some(k => about.includes(k.replace(" ","|")+'"'))) return {error:{code:"moved"}};
     try{ return await post(fn, rest); }catch(e){ tell(); return {error:{code:"offline"}}; }
   }
   /* after the changes themselves, so the place a file moves to is there */
@@ -323,6 +360,7 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
       if(!b) return; if(b.go) await drain(); else await refresh(true); sent++; tell(); })
   };
 }
-const api = {engine, record, replay, split, patch, slice, range, GIDS};
+/* what this copy can keep first: the page asks, since the installed app can be older than the page */
+const api = {engine, record, replay, split, patch, slice, range, GIDS, KEEPS:2};
 if(typeof module!=="undefined") module.exports = api; else root.Offline = api;
 })(typeof self!=="undefined" ? self : this);
