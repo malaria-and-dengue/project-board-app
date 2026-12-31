@@ -1,7 +1,9 @@
 /* Offline use of the board. No AI, no libraries. The board page calls read and write as it always does; this keeps a copy of the tabs on the phone,
    answers from it when there is no connection, keeps the changes, and sends them later. A change is never laid over someone else's newer one:
    each waiting change remembers what the cells said before, and if they say something else by then, it is held and the person is asked.
-   send(body) posts to the board's script and resolves with its answer; it rejects only when the script can't be reached. db = {get(k), set(k,v)} */
+   send(body) posts to the board's script and resolves with its answer; it rejects only when the script can't be reached. db = {get(k), set(k,v)}
+   With "instant" (the page asks for it, INSTANT in app.html) every change is kept here first, the page is told it is done, and it is sent right after, in the background.
+   Two locks: the send lock covers talking to the board, the line lock covers changing what waits, and is never held over the network, so a tap doesn't wait for a send */
 (function(root){
 "use strict";
 const GIDS = {Projects:1236865018, Steps:1605035102, Items:321460772, "Step history":1912075088, "Work calendar":1690918207, "Time off":103165555, Baselines:1203500066, Lists:900001, "List items":900002, "Baby log":900008};
@@ -38,7 +40,7 @@ function record(grid, gids, requests){
     if(q.updateCells){
       const u = q.updateCells, t = name(u.start.sheetId), rows = grid[t], i = u.start.rowIndex, col = u.start.columnIndex; if(!rows || !rows[i]) return null;
       for(const line of u.rows){ const before = rows[i].slice(), cells = line.values, vals = cells.map(text); setCells(rows, i, col, vals);
-        ops.push({kind:"set", t, k:keyOf(t,before), after:keyOf(t,rows[i]), col, base:vals.map((x,j) => s(before[col+j])), vals, cells, label:label(t, before, rows[i])}); }
+        ops.push({kind:"set", t, k:keyOf(t,before), after:keyOf(t,rows[i]), col, base:vals.map((x,j) => s(before[col+j])), vals, cells, label:label(t, before, rows[i]), ...(t==="Steps" ? {status:s(before[4])} : {})}); }
     }else if(q.appendCells){
       const t = name(q.appendCells.sheetId); if(!t || !grid[t]) return null;
       for(const line of q.appendCells.rows){ const row = line.values.map(text); trimRows(grid[t]); grid[t].push(row.slice()); ops.push({kind:"add", t, row, cells:line.values, label:label(t, row, row)}); }
@@ -96,6 +98,8 @@ function replay(grid, gids, ops, rest, force, renamed){
   const copy = {}, requests = [], clashes = [], done = new Set(); let sets = 0, moved = 0;
   const tab = t => copy[t] || (copy[t] = (grid[t]||[]).map(r => r.slice()));
   const find = (t,k) => tab(t).map((r,i) => i && isRow(t,r,k) ? i : 0).filter(Boolean);
+  /* which row each request means, so the script refuses it if rows shift between this read and the write. Not for a row added by this same change: the script hasn't got it yet */
+  const named = {}, names = t => named[t] || (named[t] = (grid[t]||[]).map(r => (WHICH[t]||[]).map(c => s((r||[])[c])))), was = (t,i) => WHICH[t] && i<names(t).length ? {was:names(t)[i]} : {};
   const mine = force===true, theirs = force==="theirs";   /* what the person picked, when asked */
   for(let n=0; n<ops.length; n++){ const o = ops[n], rows = tab(o.t), gid = gids[o.t];
     if(o.kind==="add"){
@@ -115,12 +119,20 @@ function replay(grid, gids, ops, rest, force, renamed){
       const hits = find(o.t,o.k); if(!hits.length) continue;
       const i = hits.find(i => sameRow(rows[i], o.row)) || (mine ? hits[0] : 0);
       if(!i){ if(!theirs) clashes.push({label:o.label, fields:[{col:-1, mine:"removed", theirs:"changed"}]}); continue; }
-      rows.splice(i,1); requests.push({deleteDimension:{range:{sheetId:gid, dimension:"ROWS", startIndex:i, endIndex:i+1}}});
+      const meant = was(o.t,i); names(o.t).splice(i,1);
+      rows.splice(i,1); requests.push({deleteDimension:{range:{sheetId:gid, dimension:"ROWS", startIndex:i, endIndex:i+1}}, ...meant});
     }else{
       sets++;
       const fits = i => o.vals.every((v,j) => same(rows[i][o.col+j], v)), hits = find(o.t,o.k);
       if(!hits.length){ if(find(o.t,o.after).some(fits)){ moved++; continue; } if(!theirs) clashes.push({label:o.label, gone:true, fields:[]}); continue; }
       const i = hits.find(x => o.vals.every((v,j) => same(rows[x][o.col+j], o.base[j]) || same(rows[x][o.col+j], v))) || hits[0], write = [], bad = [];
+      const closed = v => /^(done|dropped|moved)/i.test(s(v)), now4 = s(rows[i][4]), mineNow = o.col<=4 && 4<o.col+o.vals.length && same(now4, o.vals[4-o.col]);
+      /* not when this change finishes it too (the rules below handle that), nor for a task it only tidies up while finishing another: that one is left as it is */
+      const closes = x => x.col<=4 && 4<x.col+x.vals.length && closed(x.vals[4-x.col]);
+      if(!mine && o.t==="Steps" && o.status!==undefined && closed(now4) && !closed(o.status) && !closes(o) && !mineNow){
+        const freeing = [8,9,11].some(c => c===o.col) && ops.some(x => x!==o && x.t==="Steps" && x.kind==="set" && x.k!==o.k && closes(x));
+        if(freeing){ moved++; continue; }
+        if(!theirs) clashes.push({label:o.label, fields:[{col:4, name:"Status", mine:s(o.status), theirs:now4}]}); else done.add(s(rows[i][0])+" "+s(rows[i][2])); continue; }
       /* a task moved to another project, where someone else's now has its number: it takes the next one, as a new task does */
       let extra = null;
       if(o.t==="Steps"){ const will = c => { const j = c-o.col; return j>=0 && j<o.vals.length ? s(o.vals[j]) : s(rows[i][c]); }, pid = will(0), id = will(2);
@@ -140,19 +152,20 @@ function replay(grid, gids, ops, rest, force, renamed){
       if(bad.length){ if(!theirs){ clashes.push({label:o.label, fields:bad}); continue; }
         if(o.t==="Steps" && bad.some(f => f.col===4)) done.add(s(rows[i][0])+" "+s(rows[i][2])); }   /* theirs stands; the rest of the change still goes */
       if(!write.length){ moved++; if(o.t==="Steps") done.add(s(rows[i][0])+" "+s(rows[i][2])); continue; }
+      const meant = was(o.t,i);
       /* neighbouring cells go as one piece, as the board sends them */
       for(let a=0; a<write.length;){ let b = a; while(b+1<write.length && write[b+1]===write[b]+1) b++; const c0 = o.col+write[a], part = o.cells.slice(write[a], write[b]+1); setCells(rows, i, c0, part.map(text));
-        requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:c0}, rows:[{values:part}], fields:"userEnteredValue"}}); a = b+1; }
-      if(extra){ setCells(rows, i, 2, [extra]); requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:2}, rows:[{values:[cellOf(extra)]}], fields:"userEnteredValue"}}); }
+        requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:c0}, rows:[{values:part}], fields:"userEnteredValue"}, ...meant}); a = b+1; }
+      if(extra){ setCells(rows, i, 2, [extra]); requests.push({updateCells:{start:{sheetId:gid, rowIndex:i, columnIndex:2}, rows:[{values:[cellOf(extra)]}], fields:"userEnteredValue"}, ...meant}); }
     }
   }
   return {requests:clashes.length ? [] : requests, clashes, grid:clashes.length ? null : copy};
 }
 
 /* ---------- The part the page talks to ---------- */
-function engine(send, db, onState, patience = 6000, locks = root && root.navigator && root.navigator.locks){
+function engine(send, db, onState, patience = 6000, locks = root && root.navigator && root.navigator.locks, {onSent, onChanged} = {}){
   const st = {queue:[], held:[], grid:{}, gids:{...GIDS}, stored:{}, offline:false, seq:0};
-  let chain = Promise.resolve(), writes = 0, refreshed = 0, sent = 0;
+  let chain = Promise.resolve(), lineChain = Promise.resolve(), writes = 0, applied = 0, refreshed = 0, sent = 0;
   const renumbered = new Set();   /* tasks that took a new number while being sent, until the page has read them again */
   /* Two windows of the app share what is kept. The line of waiting changes has a record of its own, written only by the window that holds the lock,
      and read again each time it takes it: neither window writes over the other's changes, or sends them a second time */
@@ -162,55 +175,81 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
   const saveLine = () => db.set("queue", Object.fromEntries(LINE.map(k => [k, st[k]])));
   const saveAll = async () => { await saveLine(); await save(); };
   const line = async () => { const q = await db.get("queue"); if(q) Object.assign(st, q); };
+  /* change what waits: read it again, change it and keep it, with nobody else in between */
+  const lined = f => { const go = () => locks ? locks.request("majenda-line", f) : f(); return lineChain = lineChain.then(go, go); };
+  const edit = f => lined(async () => { await line(); const out = await f(); await saveAll(); return out; });
   const fresh = async () => { await line(); if(st.queue.length){ const v = await db.get("state"); if(v && v.grid) st.grid = v.grid; } };
-  const ready = db.get("state").then(v => across(async () => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}});   /* a tab added since this phone last saved */
+  const ready = db.get("state").then(v => across(() => lined(async () => { if(v) Object.assign(st, v, {offline:false, gids:{...GIDS, ...v.gids}});   /* a tab added since this phone last saved */
     const q = await db.get("queue"); if(q) Object.assign(st, q); else await saveLine();
     /* the app was closed while a change was on its way: whether it arrived isn't known, so it waits like any other. One that did arrive is not repeated */
-    const left = await db.get("sending"); if(left){ split(left).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); await saveAll(); await db.set("sending", null); } }));
+    if(st.queue.some(x => x.live)){ st.queue.forEach(x => { x.live = false; }); await saveLine(); }   /* sent late now: not timed, and the page is shown the board after */
+    const left = await db.get("sending"); if(left){ split(left).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), ops:part})); await saveAll(); await db.set("sending", null); } })));
   const tell = () => onState && onState({offline:st.offline, waiting:st.queue.length, held:st.held, sent, refused:st.queue.length ? st.refused||"" : ""});
   /* Google wouldn't save it (a full account): the change stays in line, and is tried again every few minutes, not all the time */
   const AGAIN = 5*60000;
   let tried = 0;
   const refused = a => !!(a.error && a.error.code==="refused");
-  const lock = f => { const go = () => across(async () => { await ready; await fresh(); return f(); }); return chain = chain.then(go, go); };
+  const lock = f => { const go = () => across(async () => { await ready; await lined(fresh); return f(); }); return chain = chain.then(go, go); };
   const post = async (fn, args) => { try{ const a = await send({do:"call", fn, args}); if(a.error) return {error:{code:"tool_error", message:a.error}}; st.offline = false; return JSON.parse(a.answer); }catch(e){ st.offline = true; throw e; } };
   const soon = (p, canSkip) => canSkip ? Promise.race([p, new Promise(ok => setTimeout(() => ok(null), patience))]) : p;
   const tabNames = () => Object.keys(st.gids).filter(n => !/^jenea private/i.test(n));
-  const readAll = async () => { const names = tabNames().concat(Object.keys(st.grid).filter(n => !st.gids[n])), a = await post("read", [names.map(n => "'"+n+"'!A:AZ")]); if(a.error) throw new Error(a.error.text||a.error.message);
+  const readAll = async only => { const names = only || tabNames().concat(Object.keys(st.grid).filter(n => !st.gids[n])), a = await post("read", [names.map(n => "'"+n+"'!A:AZ")]); if(a.error) throw new Error(a.error.text||a.error.message);
     const g = {}; names.forEach((n,i) => { g[n] = a.ok[i].map(r => r.map(x => s(x)===""?"":String(x))); }); return g; };
   /* a fresh copy of every tab, not more than once a minute, and not over a change that was made while it was being read */
   async function refresh(now){
-    if(!now && Date.now()-refreshed<60000) return; refreshed = Date.now(); const at = writes;
-    try{ const g = await readAll(); if(at===writes && !st.queue.length){ st.grid = g; await save(); } }catch(e){ refreshed = 0; }
+    if(!now && Date.now()-refreshed<60000) return; refreshed = Date.now(); const at = writes, done = applied;
+    try{ const g = await readAll(); if(at===writes && done===applied && !st.queue.length){ st.grid = g; await save(); } }catch(e){ refreshed = 0; }
     tell();
   }
-  /* send what is waiting, oldest first */
+  /* send what is waiting, oldest first. A change made just now (live) is timed, and doesn't make the page load itself again: it already shows it */
+  const BUSY = /Someone else is saving/;
+  const slow = () => edit(() => st.queue.forEach(x => { x.live = false; }));   /* it has to wait: not timed, and the page is shown the board once it goes */
   async function drain(){
-    while(st.queue.length){
-      const b = st.queue[0]; let now;
-      try{ now = await readAll(); }catch(e){ return; }
-      const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
-      if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); await saveAll(); continue; }
-      if(r.requests.length){ let a; await saveAll();   /* with any new number, in case the app closes before the answer */
-        try{ a = await post("write", [r.requests]); }catch(e){ return; }
+    let waited = false;
+    while(true){
+      await lined(line); const head = st.queue[0]; if(!head) break;
+      /* if the script answers that it can't be read, say why */
+      let now; try{ now = await readAll(head.live ? [...new Set(head.ops.map(o => o.t))] : undefined); }catch(e){ await slow(); if(!st.offline){ tried = Date.now(); await edit(() => { st.refused = String(e.message||"The board can't be read."); }); } return; }
+      /* replay may give a new task another number: worked out and kept in one go */
+      const {b, r} = await edit(() => { const b = st.queue[0]; if(!b || b.id!==head.id) return {};
+        const r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
+        if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); }
+        return {b, r}; });
+      if(!b) continue;
+      if(r.clashes.length){ sent++; waited = true; if(b.live && onSent) onSent(-1); continue; }
+      let a = null;
+      if(r.requests.length){
+        try{ a = await post("write", [r.requests]); }catch(e){ await slow(); return; }
+        /* busy, or Google wouldn't save: it stays in line and goes later */
+        if(a.error && BUSY.test(a.error.text||"")){ await slow(); return; }
+        if(refused(a)){ tried = Date.now(); await edit(() => { st.refused = a.error.text; st.queue.forEach(x => { x.live = false; }); }); return; }
         /* the script said no. "moved" may only mean the row shifted as it was read: try twice more, then ask */
-        if(refused(a)){ st.refused = a.error.text; tried = Date.now(); await saveAll(); return; }
-        if(a.error){ b.tries = (b.tries||0)+1; if(b.tries<3){ await saveAll(); continue; } st.held.push({...b, clashes:[{label:b.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue.shift(); await saveAll(); continue; } }
-      st.refused = ""; st.queue.shift(); sent++; st.grid = Object.assign(now, r.grid); await saveAll();
+        if(a.error){ const gone = await edit(() => { const x = st.queue.find(q => q.id===b.id); if(!x) return false; x.tries = (x.tries||0)+1; if(x.tries<3) return false;
+              st.held.push({...x, clashes:[{label:x.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue = st.queue.filter(q => q!==x); return true; });
+          if(gone){ sent++; waited = true; if(b.live && onSent) onSent(-1); } continue; }
+      }
+      applied++;
+      await edit(() => { st.refused = ""; st.queue = st.queue.filter(x => x.id!==b.id);
+        if(!st.queue.length) st.grid = {...st.grid, ...now, ...r.grid}; });
+      if(!b.live){ sent++; waited = true; }
+      if(b.live && onSent) onSent((Date.now()-b.at)/1000, a && a.ms>=0 ? a.ms/1000 : null);
+      tell();
     }
-    /* show the Sheet with what is still to come */
-    await refresh(true);
+    /* show the Sheet with what is still to come. After a change made just now, without holding up the next one */
+    if(waited){ await refresh(true); if(onChanged) onChanged(); } else refresh();
   }
   const sync = now => lock(async () => { const had = sent; if(st.queue.length && (now || !st.refused || Date.now()-tried>=AGAIN)) await drain(); if(!st.queue.length) await flushRefiles(); tell(); return sent-had; });
   /* quick: something was tapped on the phone's widget. The kept rows are shown at once, and the page reads again right after */
-  async function read(ranges, quick){
+  async function read(ranges, quick, instant){
     const seenNew = () => { if(!st.queue.length && ranges.some(r => /^'?Steps'?!/.test(r))) renumbered.clear(); };   /* the page is about to see the rows as they are */
     const rs = ranges.map(range), have = () => rs.every(r => r && st.grid[r.tab]), kept = () => ({ok:rs.map(r => r ? slice(st.grid, r) : [])});
-    await line(); if(quick && ["Projects","Steps","Lists","List items"].every(t => st.grid[t])) return kept();
+    await lined(line); if(quick && ["Projects","Steps","Lists","List items"].every(t => st.grid[t])) return kept();
+    /* finding the row a tap is about, or showing the change just made: the kept rows do, since sending compares them with the Sheet again */
+    if(instant && instant.saving && have()){ if(st.queue.length && !st.offline && !st.refused) sync(); return kept(); }
     /* with a change waiting, send it first. Known to be offline: don't keep the screen waiting for that */
     if(st.queue.length){ const going = sync(); if(!st.offline && !st.refused) await soon(going, have()); }
     if(!st.queue.length){
-      const at = writes, asked = post("read", [ranges]).then(async a => { if(a.ok && at===writes){ rs.forEach((r,i) => r && patch(st.grid, r, a.ok[i])); await save(); setTimeout(() => refresh(), 50); } tell(); return a; });
+      const at = writes, done = applied, asked = post("read", [ranges]).then(async a => { if(a.ok && at===writes && done===applied){ rs.forEach((r,i) => r && patch(st.grid, r, a.ok[i])); await save(); setTimeout(() => refresh(), 50); } tell(); return a; });
       asked.catch(() => {});
       /* a connection that is there but hardly moves: show the kept rows rather than wait */
       try{ const a = await soon(asked, have()); if(a){ if(a.ok) seenNew(); return a; } }catch(e){}
@@ -219,10 +258,27 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
     if(!Object.keys(st.grid).length) return {error:{code:"offline"}};
     seenNew(); return kept();
   }
-  function write(requests){
+  const stale = requests => moved(st.grid, st.gids, requests) || requests.some(q => q.was && (q.updateCells ? q.updateCells.start : q.deleteDimension.range).sheetId===st.gids.Steps && renumbered.has(s(q.was[0])+" "+s(q.was[1])));
+  const quickly = o => o.t==="Step history" ? o.kind==="add" : o.t==="Steps" && o.kind==="set" && ![0,2,16,17].some(c => c>=o.col && c<o.col+o.vals.length);
+  /* keep it on the phone, say done, then send. null: it can't be written down, so it goes the long way */
+  async function keepFirst(requests){
+    await ready;
+    const a = await lined(async () => {
+      await fresh();
+      if(stale(requests)) return {error:{code:"moved"}};
+      const grid = JSON.parse(JSON.stringify(st.grid)), ops = record(grid, st.gids, requests);
+      if(!ops || !ops.every(quickly)) return null;
+      writes++; split(ops).forEach(part => st.queue.push({id:++st.seq, at:Date.now(), live:!st.offline && !st.refused, ops:part})); st.grid = grid; await saveAll();
+      return {ok:true};
+    });
+    if(a && a.ok){ tell(); sync(); }
+    return a;
+  }
+  function write(requests, instant){
+    if(instant && instant.saving) return keepFirst(requests).then(a => a || write(requests));
     return lock(async () => {
       writes++;
-      if(moved(st.grid, st.gids, requests) || requests.some(q => q.was && (q.updateCells ? q.updateCells.start : q.deleteDimension.range).sheetId===st.gids.Steps && renumbered.has(s(q.was[0])+" "+s(q.was[1])))) return {error:{code:"moved"}};   /* the page read before rows shifted here */
+      if(stale(requests)) return {error:{code:"moved"}};   /* the page read before rows shifted here */
       const grid = JSON.parse(JSON.stringify(st.grid)), ops = record(grid, st.gids, requests);
       if(!st.queue.length){
         if(ops) await db.set("sending", ops);
@@ -236,15 +292,17 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
       return {ok:true};
     }).then(a => { if(st.queue.length && !st.offline && !st.refused) sync(); return a; });
   }
-  async function api(fn, args, quick){
+  async function api(fn, args, quick, instant){
     await ready; const rest = args.slice(1);   /* the page's first argument is its key; send() adds its own */
-    if(fn==="read") return read(rest[0], quick);
-    if(fn==="write") return write(rest[0]);
+    if(fn==="read") return read(rest[0], quick, instant);
+    if(fn==="write") return write(rest[0], instant);
     if(fn==="store"){ const [p, v] = rest[0], col = p.split("/")[0], l = st.stored[col] = (st.stored[col]||[]).filter(x => x.id!==p.slice(col.length+1)); l.push({id:p.slice(col.length+1), v}); 
       try{ return await post(fn, rest); }catch(e){ (st.later = st.later||{})[p] = v; await save(); tell(); return {ok:true}; } }
     if(fn==="stored"){ try{ await flushStored(); const a = await post(fn, rest); if(a.ok){ st.stored[rest[0]] = a.ok; await save(); } return a; }catch(e){ return {ok:st.stored[rest[0]]||[]}; } }
     /* a photo moving with its line waits for the connection, as the move itself does */
     if(fn==="refile"){ (st.refiles = st.refiles||[]).push(rest); await save(); await sync(); return {ok:true}; }
+    /* anything else may be about a row that is still on its way (a file, a calendar event): that goes first */
+    if(instant && fn!=="perf" && st.queue.length && !st.offline && !st.refused) await sync();
     try{ return await post(fn, rest); }catch(e){ tell(); return {error:{code:"offline"}}; }
   }
   /* after the changes themselves, so the place a file moves to is there */
@@ -252,16 +310,17 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
   async function flushStored(){ for(const [p,v] of Object.entries(st.later||{})){ await post("store", [[p,v]]); delete st.later[p]; } }
   return {
     ready, state:st,
-    api:(fn, args, quick) => api(fn, args, quick).then(a => JSON.stringify(a)),
+    api:(fn, args, quick, instant) => api(fn, args, quick, instant).then(a => JSON.stringify(a)),
     sync:now => flushStored().catch(() => {}).then(() => sync(now===true)),
     /* the person gave up on the change that is next in line */
-    drop:() => lock(async () => { st.queue.shift(); st.refused = ""; await saveAll(); await refresh(true); sent++; tell(); }),
+    drop:() => lock(async () => { await edit(() => { st.queue.shift(); st.refused = ""; }); await refresh(true); sent++; tell(); }),
     tables:t => { Object.assign(st.gids, t); return save(); },
     fill:() => ready.then(() => refresh(true)),
-    /* the person chose: mine is written over theirs, or dropped */
-    choose:(id, mine) => lock(async () => { const i = st.held.findIndex(x => x.id===id); if(i<0) return; const b = st.held.splice(i,1)[0]; st.refused = "";
-      /* keeping the board's version drops only what clashed: the rest of what was done still goes. A change the board refused is dropped whole */
-      if(mine || !b.clashes.some(c => c.refused)){ st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:mine ? true : "theirs"}); await saveAll(); await drain(); } else { await saveAll(); await refresh(true); } sent++; tell(); })
+    /* the person chose: mine is written over theirs, or dropped. "again" is for a change the board refused: sent once more, asking as before if it clashes */
+    choose:(id, mine) => lock(async () => { const b = await edit(() => { const i = st.held.findIndex(x => x.id===id); if(i<0) return null; const b = st.held.splice(i,1)[0]; st.refused = "";
+        /* keeping the board's version drops only what clashed: the rest of what was done still goes. A change the board refused is dropped whole */
+        const go = mine || !b.clashes.some(c => c.refused); if(go) st.queue.unshift({id:b.id, at:b.at, ops:b.ops, force:mine==="again" ? b.force : mine ? true : "theirs"}); return {go}; });
+      if(!b) return; if(b.go) await drain(); else await refresh(true); sent++; tell(); })
   };
 }
 const api = {engine, record, replay, split, patch, slice, range, GIDS};
