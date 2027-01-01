@@ -63,8 +63,14 @@ function record(grid, gids, requests){
   }
   return together(ops);
 }
+/* the answer written into a finished task's status */
+const chose = v => (/\. Chose: (.*?)(\. Was: |$)/.exec(s(v))||[])[1]||"";
 /* A task that changes both its project and its number does it in one step. Halfway, two tasks could have one name, and what follows could land on the other */
 function together(ops){
+  /* A history line's minutes and note are one change: sent apart, a save that arrived but lost its answer would look half there */
+  for(let a=0; a+1<ops.length; a++){ const p = ops[a], n = ops[a+1]; if(p.t!=="Step history" || n.t!==p.t || p.kind!=="set" || n.kind!=="set" || n.k!==p.after) continue;
+    const gap = []; for(let c=p.col+p.vals.length; c<n.col; c++) gap.push(c); if(n.col<p.col+p.vals.length || !gap.every(c => worked(p.t,c))) continue;
+    ops.splice(a, 2, {...p, after:n.after, base:p.base.concat(gap.map(() => ""), n.base), vals:p.vals.concat(gap.map(() => ""), n.vals), cells:p.cells.concat(gap.map(() => ({})), n.cells)}); }
   for(let a=0; a<ops.length; a++){ const p = ops[a]; if(p.t!=="Steps" || p.kind!=="set" || p.col!==0 || p.vals.length!==1) continue;
     const b = ops.findIndex((x,i) => i>a && x.t==="Steps" && x.kind==="set" && x.at===p.at && x.col===2), n = ops[b]; if(!n) continue;
     ops[a] = {...p, after:n.after, base:[p.base[0], p.name, n.base[0]], vals:[p.vals[0], p.name, n.vals[0]], cells:[p.cells[0], cellOf(p.name), n.cells[0]]};
@@ -86,6 +92,13 @@ function split(ops){
   const by = new Map(); ops.forEach((o,n) => { const k = o.kind==="set" ? o.t+o.k : "add"+n; (by.get(k) || by.set(k,[]).get(k)).push(o); }); return [...by.values()];
 }
 
+/* A history line that is held for a question takes the changes waiting for that line (the minutes) with it: on their own they would find no line */
+function withMinutes(ops, st){
+  const mine = new Set(ops.filter(o => o.t==="Step history" && o.kind==="add").map(o => rowKey(o.t,o.row))); let all = ops;
+  st.queue = st.queue.filter(x => { if(!x.ops.every(o => o.t==="Step history" && o.kind==="set" && mine.has(o.k))) return true; x.ops.forEach(o => mine.add(o.after)); all = all.concat(x.ops); return false; });
+  return all;
+}
+
 /* ---------- Two new rows with one number ---------- */
 function renumber(rows, t, row, waiting = []){
   const at = t==="Projects"||t==="Lists" ? 0 : 2, old = s(row[at]);
@@ -100,7 +113,10 @@ function renumber(rows, t, row, waiting = []){
 /* later changes that name the old number follow it */
 function follow(ops, ren){
   for(const o of ops){ const pidAt = o.t==="Step history" ? 9 : 0, row = o.kind==="add" ? o.row : o.kind==="del" ? o.row : null;
-    const fix = k => { if(!k) return k; const a = JSON.parse(k); if(ren.project){ return JSON.stringify(a.map(x => x===ren.from ? ren.to : x)); } return a[0]===ren.pid && a[1]===ren.from && o.t===ren.t ? JSON.stringify([a[0], ren.to].concat(a.slice(2))) : k; };
+    const fix = k => { if(!k) return k; const a = JSON.parse(k);
+      /* a history line goes by all its cells: number in column C, project in J */
+      if(o.t==="Step history" && a[0]==="row" && !ren.project){ if(ren.t==="Steps" && a[10]===ren.pid && a[3]===ren.from) a[3] = ren.to; return JSON.stringify(a); }
+      if(ren.project){ return JSON.stringify(a.map(x => x===ren.from ? ren.to : x)); } return a[0]===ren.pid && a[1]===ren.from && o.t===ren.t ? JSON.stringify([a[0], ren.to].concat(a.slice(2))) : k; };
     o.k = fix(o.k); o.after = fix(o.after);
     if(!row){
       /* a change to cells: a link to the new task, or a move into the new project, names the old number too */
@@ -176,7 +192,7 @@ function replay(grid, gids, ops, rest, force, renamed){
       o.vals.forEach((v,j) => { const cur = rows[i][o.col+j], c = o.col+j; if(worked(o.t,c) || same(cur,v)) return;
         if(!mine && !same(cur,o.base[j])){
           /* both of us finished it, on different days: theirs stands */
-          if(o.t!=="Lists" && c===4 && /^(done|dropped)/i.test(s(cur)) && s(cur).split(" ")[0]===s(v).split(" ")[0]) return;
+          if(o.t!=="Lists" && c===4 && /^(done|dropped)/i.test(s(cur)) && s(cur).split(" ")[0]===s(v).split(" ")[0] && (!chose(v) || chose(v)===chose(cur))) return;
           /* both phones stopped the same feed or sleep: the first stop stands */
           if(o.t==="Baby log" && c===3 && s(cur) && s(v) && !s(o.base[j])) return;
           if((o.t==="Steps"||o.t==="List items") && c===22 && s(cur) && s(v)) return;
@@ -247,7 +263,7 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
       const {b, r} = await edit(() => { const b = st.queue[0]; if(!b || b.id!==head.id) return {};
         const had = renumbered.size, r = replay(now, st.gids, b.ops, st.queue.slice(1).flatMap(x => x.ops), b.force, renumbered);
         if(renumbered.size>had) waited = true;   /* the page still shows the old number */
-        if(r.clashes.length){ st.held.push({...b, clashes:r.clashes}); st.queue.shift(); }
+        if(r.clashes.length){ st.queue.shift(); st.held.push({...b, ops:withMinutes(b.ops, st), clashes:r.clashes}); }
         return {b, r}; });
       if(!b) continue;
       if(r.clashes.length){ sent++; waited = true; if(b.live && onSent) onSent(-1); continue; }
@@ -259,7 +275,7 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
         if(refused(a)){ tried = Date.now(); await edit(() => { st.refused = a.error.text; st.queue.forEach(x => { x.live = false; }); }); return; }
         /* the script said no. "moved" may only mean the row shifted as it was read: try twice more, then ask */
         if(a.error){ const gone = await edit(() => { const x = st.queue.find(q => q.id===b.id); if(!x) return false; x.tries = (x.tries||0)+1; if(x.tries<3) return false;
-              st.held.push({...x, clashes:[{label:x.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); st.queue = st.queue.filter(q => q!==x); return true; });
+              st.queue = st.queue.filter(q => q!==x); st.held.push({...x, ops:withMinutes(x.ops, st), clashes:[{label:x.ops[0].label, refused:a.error.text||"The board refused this change.", fields:[]}]}); return true; });
           if(gone){ sent++; waited = true; if(b.live && onSent) onSent(-1); } continue; }
       }
       applied++;
@@ -294,7 +310,7 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
   }
   const stale = requests => moved(st.grid, st.gids, requests) || requests.some(q => q.was && (q.updateCells ? q.updateCells.start : q.deleteDimension.range).sheetId===st.gids.Steps && renumbered.has(s(q.was[0])+" "+s(q.was[1])));
   /* what can be shown as done before the Sheet has it. A new task: nothing private, no links, and no other task changed with it. A task that is there: not its project, number or privacy, and its owner only when it isn't private */
-  const quickly = ops => ops.every(o => o.t==="Step history" ? o.kind==="add" : o.t!=="Steps" ? false
+  const quickly = ops => ops.every(o => o.t==="Step history" ? o.kind==="add" || (o.kind==="set" && o.col>=6 && o.col+o.vals.length<=9) : o.t!=="Steps" ? false
     : o.kind==="add" ? ops.filter(x => x.t==="Steps").length===1 && !s(o.row[11]) && !s(o.row[17])
     : o.kind==="set" && ![0,2,17].concat(o.priv ? [16] : []).some(c => c>=o.col && c<o.col+o.vals.length));
   /* keep it on the phone, say done, then send. null: it can't be written down, so it goes the long way */
@@ -363,6 +379,6 @@ function engine(send, db, onState, patience = 6000, locks = root && root.navigat
   };
 }
 /* what this copy can keep first: the page asks, since the installed app can be older than the page */
-const api = {engine, record, replay, split, patch, slice, range, GIDS, KEEPS:2};
+const api = {engine, record, replay, split, patch, slice, range, GIDS, KEEPS:3};
 if(typeof module!=="undefined") module.exports = api; else root.Offline = api;
 })(typeof self!=="undefined" ? self : this);
