@@ -13,11 +13,13 @@ const KEYCOLS = {Projects:[0], Steps:[0,2], Items:[0,2], "Work calendar":[0,9], 
 const WHICH = {Projects:[0], Steps:[0,2], Items:[0,2], Lists:[0], "List items":[2], "Step history":[2,3,9], Baselines:[0,3], "Baby log":[0]};
 const s = v => String(v===undefined||v===null ? "" : v).replace(/\r\n?/g,"\n").trim();
 const same = (a,b) => s(a)===s(b) || (s(a)!=="" && s(b)!=="" && !isNaN(Number(a)) && Number(a)===Number(b));
-const sameRow = (a,b) => { for(let i=0; i<Math.max(a.length,b.length); i++) if(!same(a[i],b[i])) return false; return true; };
-const rowKey = row => { const all = row.map(s); while(all.length && !all[all.length-1]) all.pop(); return JSON.stringify(["row"].concat(all)); };
-const keyOf = (tab,row) => { const c = KEYCOLS[tab]; return c && c.every(i => s(row[i])) ? JSON.stringify(c.map(i => s(row[i]))) : rowKey(row); };
+/* columns the Sheet works out itself (a formula in the first rows): sent empty, read back filled in, so they say nothing about whether two rows are the same (writeFor_ in Code.gs has the same) */
+const WORKED = {Steps:[1], Items:[1], "List items":[1], "Step history":[7]}, worked = (t,c) => (WORKED[t]||[]).includes(c);
+const sameRow = (t,a,b) => { for(let i=0; i<Math.max(a.length,b.length); i++) if(!worked(t,i) && !same(a[i],b[i])) return false; return true; };
+const rowKey = (tab,row) => { const all = row.map((x,i) => worked(tab,i) ? "" : s(x)); while(all.length && !all[all.length-1]) all.pop(); return JSON.stringify(["row"].concat(all)); };
+const keyOf = (tab,row) => { const c = KEYCOLS[tab]; return c && c.every(i => s(row[i])) ? JSON.stringify(c.map(i => s(row[i]))) : rowKey(tab,row); };
 /* a change that waited since before list lines went by their ID still names the whole row */
-const isRow = (tab,row,k) => keyOf(tab,row)===k || (k.startsWith('["row",') && rowKey(row)===k);
+const isRow = (tab,row,k) => keyOf(tab,row)===k || (k.startsWith('["row",') && rowKey(tab,row)===rowKey(tab,JSON.parse(k).slice(1)));
 const text = c => { const u = c && c.userEnteredValue; return !u ? "" : String(Object.values(u)[0]); };
 const cellOf = v => s(v)==="" ? {} : {userEnteredValue:{stringValue:String(v)}};
 const colNum = x => x.split("").reduce((n,c) => n*26+c.charCodeAt(0)-64, 0);
@@ -125,7 +127,7 @@ function replay(grid, gids, ops, rest, force, renamed){
   for(let n=0; n<ops.length; n++){ const o = ops[n], rows = tab(o.t), gid = gids[o.t];
     if(o.kind==="add"){
       const k = keyOf(o.t,o.row), hits = find(o.t,k);
-      if(hits.some(i => sameRow(rows[i], o.row))) continue;   /* it arrived already: the answer got lost on the way back */
+      if(hits.some(i => sameRow(o.t, rows[i], o.row))) continue;   /* it arrived already: the answer got lost on the way back */
       if(hits.length && (o.t==="List items" || o.t==="Baby log") && s(o.row[KEYCOLS[o.t][0]])) continue;   /* their IDs are made at random, so it is this one, changed since */
       if(o.t==="Step history" && done.has(s(o.row[9])+" "+s(o.row[2]))) continue;
       if(hits.length && KEYCOLS[o.t] && !k.startsWith('["row",')){
@@ -138,13 +140,13 @@ function replay(grid, gids, ops, rest, force, renamed){
       append(rows, o.t, o.row.slice()); requests.push({appendCells:{sheetId:gid, rows:[{values:o.cells}], fields:"userEnteredValue"}, ...(o.t==="Steps" ? {unused:true} : {})});
     }else if(o.kind==="del"){
       const hits = find(o.t,o.k); if(!hits.length) continue;
-      const i = hits.find(i => sameRow(rows[i], o.row)) || (mine ? hits[0] : 0);
+      const i = hits.find(i => sameRow(o.t, rows[i], o.row)) || (mine ? hits[0] : 0);
       if(!i){ if(!theirs) clashes.push({label:o.label, fields:[{col:-1, mine:"removed", theirs:"changed"}]}); continue; }
       const meant = was(o.t,i); names(o.t).splice(i,1);
       rows.splice(i,1); requests.push({deleteDimension:{range:{sheetId:gid, dimension:"ROWS", startIndex:i, endIndex:i+1}}, ...meant});
     }else{
       sets++;
-      const fits = i => o.vals.every((v,j) => same(rows[i][o.col+j], v));
+      const fits = i => o.vals.every((v,j) => worked(o.t,o.col+j) || same(rows[i][o.col+j], v));
       /* a task is the one with this number AND this title: a number can pass to another task while a change waits */
       const titled = o.title!==undefined && !(o.col<=3 && 3<o.col+o.vals.length);   /* a change to the title itself is compared cell for cell below */
       const numbered = find(o.t,o.k); let hits = numbered.filter(x => !titled || s(rows[x][3])===o.title);
@@ -153,7 +155,7 @@ function replay(grid, gids, ops, rest, force, renamed){
         if(mine) hits = numbered;
         else { if(!theirs) clashes.push({label:o.label, fields:[{col:3, name:"Step", mine:o.title, theirs:s(rows[numbered[0]][3])}]}); continue; } }
       if(!hits.length){ if(find(o.t,o.after).some(fits)){ moved++; continue; } if(!theirs) clashes.push({label:o.label, gone:true, fields:[]}); continue; }
-      const i = hits.find(x => o.vals.every((v,j) => same(rows[x][o.col+j], o.base[j]) || same(rows[x][o.col+j], v))) || hits[0], write = [], bad = [];
+      const i = hits.find(x => o.vals.every((v,j) => worked(o.t,o.col+j) || same(rows[x][o.col+j], o.base[j]) || same(rows[x][o.col+j], v))) || hits[0], write = [], bad = [];
       const closed = v => /^(done|dropped|moved)/i.test(s(v)), now4 = s(rows[i][4]), mineNow = o.col<=4 && 4<o.col+o.vals.length && same(now4, o.vals[4-o.col]);
       /* not when this change finishes it too (the rules below handle that), nor for a task it only tidies up while finishing another: that one is left as it is */
       const closes = x => x.col<=4 && 4<x.col+x.vals.length && closed(x.vals[4-x.col]);
@@ -171,7 +173,7 @@ function replay(grid, gids, ops, rest, force, renamed){
           const ren = {t:o.t, pid, from:id, to:renumber(rows, o.t, [pid,"",id], ops.concat(rest)), project:false};
           if(2>=o.col && 2<o.col+o.vals.length){ o.vals[2-o.col] = ren.to; o.cells[2-o.col] = cellOf(ren.to); } else extra = ren.to;
           o.after = JSON.stringify([pid, ren.to]); follow(ops.slice(n+1), ren); follow(rest, ren); if(renamed) renamed.add(pid+" "+id); } }
-      o.vals.forEach((v,j) => { const cur = rows[i][o.col+j], c = o.col+j; if(same(cur,v)) return;
+      o.vals.forEach((v,j) => { const cur = rows[i][o.col+j], c = o.col+j; if(worked(o.t,c) || same(cur,v)) return;
         if(!mine && !same(cur,o.base[j])){
           /* both of us finished it, on different days: theirs stands */
           if(o.t!=="Lists" && c===4 && /^(done|dropped)/i.test(s(cur)) && s(cur).split(" ")[0]===s(v).split(" ")[0]) return;
